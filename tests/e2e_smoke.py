@@ -242,9 +242,9 @@ def main() -> int:
           f"state={status.get('state')} error={status.get('error')}")
     stages = status.get("stages") or {}
     stage_states = {k: (v or {}).get("state") for k, v in stages.items()}
-    check("五阶段全部 success",
+    check("六阶段全部 success",
           all(stage_states.get(k) == "success"
-              for k in ("story", "script", "director", "concat", "critic")),
+              for k in ("story", "script", "voice", "director", "concat", "critic")),
           json.dumps(stage_states, ensure_ascii=False))
     shots = status.get("shots") or []
     check("3 个镜头全部 success",

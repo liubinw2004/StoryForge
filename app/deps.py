@@ -1,17 +1,14 @@
-"""依赖注入：全局单例的 ConfigStore / TaskManager 与 LLM 客户端工厂。"""
+"""依赖注入：全局单例的 ConfigStore / TaskManager。"""
 
 from __future__ import annotations
 
 import threading
 
-from app.models.schemas import Config
 from app.services.config_store import ConfigStore
-from app.services.llm_client import LLMClient, build_llm_client
 
 __all__ = [
     "get_config_store",
     "get_task_manager",
-    "get_llm_client",
     "reset_singletons",
 ]
 
@@ -38,19 +35,6 @@ def get_task_manager():
 
             _task_manager = TaskManager()
         return _task_manager
-
-
-def get_llm_client(cfg: Config | None = None) -> LLMClient:
-    """基于（当前或指定）配置构造 LLM 客户端。
-
-    Args:
-        cfg: 配置对象；为 None 时读取当前持久化配置（含明文 key）。
-
-    Returns:
-        LLM 客户端实例。
-    """
-    effective = cfg if cfg is not None else get_config_store().get_raw()
-    return build_llm_client(effective)
 
 
 def reset_singletons() -> None:

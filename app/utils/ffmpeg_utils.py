@@ -24,10 +24,11 @@ __all__ = [
     "FFmpegError",
     "probe_ffmpeg",
     "make_mock_video",
-    "make_mock_image",
     "extract_last_frame",
     "extract_tail_frame",
     "concat_videos",
+    "mux_audio",
+    "make_mock_audio",
     "trim_clip",
     "export_from_edl",
     "probe_duration",
@@ -462,88 +463,6 @@ def make_mock_video(
         shutil.rmtree(workdir, ignore_errors=True)
 
 
-# --------------------------------------------------------------------------- #
-# Mock 占位图片（场景开场帧）
-# --------------------------------------------------------------------------- #
-def make_mock_image(
-    out_path: str,
-    header: str = "",
-    width: int = 1280,
-    height: int = 720,
-    *,
-    color: str = "0x334155",
-    timeout: int = 120,
-) -> str:
-    """生成一张纯色占位 JPG（可选叠加居中文字），用于 Mock 模式的场景开场帧。
-
-    零成本、纯本地（ffmpeg lavfi），与 :func:`make_mock_video` 同一套降级思想：
-    ① 纯色 + 文字（有字体时）；② 纯色无文字。**绝不访问网络**。
-
-    Args:
-        out_path: 输出 jpg 绝对路径。
-        header: 叠加在画面中央的文字（空则不加）。
-        width: 宽。
-        height: 高。
-        color: 底色（ffmpeg 颜色字面量，如 ``0x334155``）。
-        timeout: 超时秒数。
-
-    Returns:
-        落盘后的绝对路径。
-
-    Raises:
-        FFmpegError: 所有降级方案均失败。
-    """
-    out_abs = os.path.abspath(out_path)
-    Path(out_abs).parent.mkdir(parents=True, exist_ok=True)
-    exe = _require_ffmpeg()
-
-    workdir = tempfile.mkdtemp(prefix="storyforge_mockimg_")
-    try:
-        font = _find_font()
-        header_text = (header or "").replace("\n", " ").strip()
-
-        source = f"color=c={color}:s={width}x{height}"
-        attempts: list[tuple[bool, str]] = []
-        if header_text and font:
-            (Path(workdir) / "header.txt").write_text(header_text, encoding="utf-8")
-            escaped_font = _filter_escape_path(font)
-            font_size = max(24, int(height * 0.08))
-            vf = (
-                f"drawtext=fontfile='{escaped_font}':textfile='header.txt'"
-                f":fontcolor=white:fontsize={font_size}:x=(w-text_w)/2:y=(h-text_h)/2"
-            )
-            attempts.append((True, vf))
-        attempts.append((False, ""))
-
-        last_error = ""
-        for use_text, vf in attempts:
-            cmd = [exe, "-y", "-f", "lavfi", "-i", source]
-            if vf:
-                cmd += ["-vf", vf]
-            cmd += ["-frames:v", "1", "-q:v", "3", out_abs]
-            try:
-                proc = _run(cmd, cwd=workdir, timeout=timeout)
-            except FFmpegError as exc:
-                last_error = str(exc)
-                if exc.code == ErrorCode.FFM_NOT_FOUND:
-                    raise
-                continue
-            if proc.returncode == 0 and os.path.exists(out_abs) and os.path.getsize(out_abs) > 0:
-                _log.info(
-                    "Mock 开场帧已生成：%s（%sx%s, 文字=%s）",
-                    os.path.basename(out_abs),
-                    width,
-                    height,
-                    use_text,
-                )
-                return out_abs
-            last_error = (proc.stderr or "")[-400:]
-            _log.warning("Mock 开场帧方案 [文字=%s] 失败，尝试降级…", use_text)
-
-        raise FFmpegError(ErrorCode.FFM_EXEC_FAILED, f"Mock 开场帧生成失败：{last_error}")
-    finally:
-        shutil.rmtree(workdir, ignore_errors=True)
-
 
 # --------------------------------------------------------------------------- #
 # 抽末帧
@@ -693,6 +612,116 @@ def concat_videos(video_paths: list[str], out_mp4: str) -> str:
         raise FFmpegError(ErrorCode.FFM_CONCAT_FAILED, f"视频拼接失败：{last_error}")
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+# --------------------------------------------------------------------------- #
+# 音轨：把配音混入无声视频（人声一致性增量）
+# --------------------------------------------------------------------------- #
+def mux_audio(
+    video_path: str,
+    audio_path: str,
+    out_mp4: str,
+    *,
+    audio_offset: float = 0.0,
+) -> str:
+    """把音轨混入视频，产出带声音的片段。
+
+    对齐策略：
+    - 音频短于视频：尾部补静音（``apad``），视频保持完整；
+    - 音频长于视频：以音频为准截断视频（``-shortest``）；
+    - ``audio_offset`` > 0 时音频延后起播（用于多角色同镜排队）。
+
+    统一输出 AAC 192k / 48kHz 立体声，视频流 ``-c:v copy`` 不重编码。
+
+    Args:
+        video_path: 输入视频路径（可无声）。
+        audio_path: 输入音频路径。
+        out_mp4: 输出 mp4 路径。
+        audio_offset: 音频起始偏移（秒）。
+
+    Returns:
+        落盘后的 mp4 绝对路径。
+
+    Raises:
+        FFmpegError: 输入缺失或混流失败。
+    """
+    src_v = os.path.abspath(video_path)
+    src_a = os.path.abspath(audio_path)
+    if not os.path.exists(src_v):
+        raise FFmpegError(ErrorCode.FFM_EXEC_FAILED, f"视频不存在：{src_v}")
+    if not os.path.exists(src_a):
+        raise FFmpegError(ErrorCode.FFM_EXEC_FAILED, f"音频不存在：{src_a}")
+
+    out_abs = os.path.abspath(out_mp4)
+    Path(out_abs).parent.mkdir(parents=True, exist_ok=True)
+    exe = _require_ffmpeg()
+
+    # 延后起播用 adelay（毫秒）；补静音用 apad
+    filters = []
+    if audio_offset > 0:
+        delay_ms = int(round(audio_offset * 1000))
+        filters.append(f"adelay={delay_ms}|{delay_ms}")
+    filters.append("apad")
+    af = ",".join(filters)
+
+    cmd = [
+        exe, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", src_v,
+        "-i", src_a,
+        "-map", "0:v:0",
+        "-map", "1:a:0",
+        "-c:v", "copy",
+        "-af", af,
+        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+        "-shortest",
+        "-movflags", "+faststart",
+        out_abs,
+    ]
+
+    proc = _run(cmd, timeout=300)
+    if proc.returncode != 0 or not os.path.exists(out_abs) or os.path.getsize(out_abs) == 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise FFmpegError(ErrorCode.FFM_EXEC_FAILED, f"音轨混流失败：{detail}")
+
+    _log.info("音轨混流完成：%s", os.path.basename(out_abs))
+    return out_abs
+
+
+def make_mock_audio(text: str, out_wav: str, *, frequency: int = 440) -> str:
+    """合成占位音轨（正弦波），供 Mock 配音与测试使用。
+
+    时长按中文语速约 4.5 字/秒估算，音量极低避免刺耳。
+
+    Args:
+        text: 文本（仅用于估算时长）。
+        out_wav: 输出 wav 路径。
+        frequency: 正弦波频率（Hz）。
+
+    Returns:
+        落盘后的 wav 绝对路径。
+
+    Raises:
+        FFmpegError: 合成失败。
+    """
+    duration = max(1.0, len(text.strip()) / 4.5)
+    out_abs = os.path.abspath(out_wav)
+    Path(out_abs).parent.mkdir(parents=True, exist_ok=True)
+    exe = _require_ffmpeg()
+
+    cmd = [
+        exe, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi",
+        "-i", f"sine=frequency={frequency}:duration={duration:.2f}",
+        "-af", "volume=0.04",
+        "-ar", "48000", "-ac", "1",
+        "-c:a", "pcm_s16le",
+        out_abs,
+    ]
+    proc = _run(cmd, timeout=60)
+    if proc.returncode != 0 or not os.path.exists(out_abs):
+        detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+        raise FFmpegError(ErrorCode.FFM_EXEC_FAILED, f"占位音轨合成失败：{detail}")
+    return out_abs
 
 
 # --------------------------------------------------------------------------- #

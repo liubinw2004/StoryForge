@@ -21,7 +21,15 @@
 ## 快速开始（3 步）
 
 1. 确认本机已安装 **Python 3.10+**（推荐 3.13）与 **FFmpeg**（且已加入 PATH）。
-2. 双击项目根目录的 **`start.bat`**。首次运行会自动创建虚拟环境并安装依赖（约 1–3 分钟）。
+2. 双击项目根目录的启动脚本：
+
+   | 场景 | 双击 | 它会做什么 |
+   | --- | --- | --- |
+   | **LLM 在远程 GPU 服务器上**（本项目生产配置） | **`start_all.bat`** | 启动远程 `llama-server` → 建 SSH 隧道 → 等模型加载 → 启动服务 |
+   | 本地 Ollama / 公网 API | **`start.bat`** | 建 venv → 装依赖 → 检测 FFmpeg → 启动服务 |
+
+   首次运行会自动创建虚拟环境并安装依赖（约 1–3 分钟）。两个脚本都可重复双击，停止用 `stop_all.bat`。
+
 3. 服务启动后浏览器会自动打开（默认 `http://127.0.0.1:8000`，端口被占用自动 +1）。
    在页面里：配置 → 输入对话 → 点「开始生成」→ 预览下载 → 查看评估报告。
 
@@ -33,7 +41,11 @@
 
 ```
 storyforge/
-├── start.bat                 # 一键启动（建 venv → 装依赖 → 检测 FFmpeg → 启动 → 开浏览器）
+├── start_all.bat             # 一键启动全链路（远程 LLM → SSH 隧道 → Web 服务）
+├── stop_all.bat              # 一键停止（SSH 隧道 + Web 服务）
+├── start.bat                 # 仅启动 Web 服务（建 venv → 装依赖 → 检测 FFmpeg → 启动 → 开浏览器）
+├── config/
+│   └── tunnel.json           # SSH 隧道参数（服务器地址/端口/远端启动脚本）
 ├── requirements.txt          # Python 依赖声明
 ├── README.md                 # 本文件
 ├── docs/
@@ -63,6 +75,8 @@ storyforge/
 ├── scripts/
 │   ├── e2e_llamacpp.py       # 远程 llama.cpp 端到端自检（写临时配置 → 跑流水线 → 还原）
 │   ├── bench_llm.py          # LLM 性能基准
+│   ├── boot_all.py           # start_all.bat 的编排逻辑（远端 LLM → 隧道 → 等服务就绪 → 启动）
+│   ├── stop_all.py           # stop_all.bat 的停止逻辑（只结束本项目进程）
 │   └── launcher.py           # start.bat 的启动逻辑
 ├── outputs/<时间戳>/          # 运行时生成：每次任务的产物
 └── logs/app.log              # 运行时生成：应用日志

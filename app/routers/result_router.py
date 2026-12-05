@@ -20,6 +20,9 @@ _MEDIA_TYPES = {
     ".png": "image/png",
     ".json": "application/json",
     ".txt": "text/plain",
+    ".wav": "audio/wav",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
 }
 
 
@@ -68,6 +71,17 @@ def get_frame(task_id: str, name: str):
     suffix = target.suffix.lower()
     if suffix not in (".jpg", ".jpeg", ".png"):
         raise HTTPException(status_code=400, detail=err_msg(ErrorCode.SYS_BAD_REQUEST, "仅支持访问图片文件"))
+    media_type = _MEDIA_TYPES.get(suffix, "application/octet-stream")
+    return FileResponse(str(target), media_type=media_type, filename=target.name)
+
+
+@router.get("/{task_id}/audio/{name:path}")
+def get_audio(task_id: str, name: str):
+    """返回配音音频（``audio/shot_001.wav``），供前端试听。"""
+    target = _resolve_task_file(task_id, name)
+    suffix = target.suffix.lower()
+    if suffix not in (".wav", ".mp3", ".m4a"):
+        raise HTTPException(status_code=400, detail=err_msg(ErrorCode.SYS_BAD_REQUEST, "仅支持访问音频文件"))
     media_type = _MEDIA_TYPES.get(suffix, "application/octet-stream")
     return FileResponse(str(target), media_type=media_type, filename=target.name)
 

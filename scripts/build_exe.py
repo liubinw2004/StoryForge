@@ -32,7 +32,8 @@ BUILD_DIR = PROJECT_ROOT / "build"
 APP_NAME = "StoryForge"
 VERSION = "1.0.0"
 
-# 本机 FFmpeg 8.1（Gyan build）默认位置；可通过环境变量 FFMPEG_BIN_DIR 覆盖。
+# 历史默认位置（Gyan build 8.1，winget 版本化目录，可能已不存在）；
+# 仅作兜底，实际优先使用环境变量 FFMPEG_BIN_DIR 与 PATH。
 _DEFAULT_FFMPEG_DIR = (
     r"C:\Users\31706\AppData\Local\Microsoft\WinGet\Packages"
     r"\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\ffmpeg-8.1-full_build\bin"
@@ -146,11 +147,17 @@ def build_with_pyinstaller(python: str) -> Path:
 
 
 def _locate_ffmpeg_source() -> Path:
-    """定位本机 FFmpeg 的 bin 目录（环境变量优先，其次默认位置，最后 PATH）。"""
+    """定位本机 FFmpeg 的 bin 目录（环境变量优先，其次 PATH，最后历史默认位置）。"""
     override = os.environ.get("FFMPEG_BIN_DIR", "").strip()
     candidates = []
     if override:
         candidates.append(Path(override))
+    # PATH 优先于硬编码路径：winget 升级/清理后旧的版本化目录会消失，
+    # 但用户 PATH 里通常仍有可用的 ffmpeg（如 ~/.local/bin）。
+    for name in ("ffmpeg", "ffprobe"):
+        located = shutil.which(name)
+        if located:
+            candidates.append(Path(located).resolve().parent)
     candidates.append(Path(_DEFAULT_FFMPEG_DIR))
 
     for candidate in candidates:

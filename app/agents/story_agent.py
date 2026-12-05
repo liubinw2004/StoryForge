@@ -14,7 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.agents.base_agent import BaseAgent
-from app.models.schemas import Character, StoryBeat, StoryDocument
+from app.models.schemas import StoryBeat, StoryDocument
 from app.services.llm_client import LLMError
 from app.services.prompt_templates import (
     story_system_prompt,
@@ -95,17 +95,7 @@ class StoryAgent(BaseAgent):
         setting = str(setting)
 
         # 角色表（复用 Character{name, desc}）
-        raw_characters = data.get("characters") or []
-        characters: list[Character] = []
-        if isinstance(raw_characters, list):
-            for item in raw_characters:
-                if isinstance(item, dict):
-                    characters.append(
-                        Character(
-                            name=str(item.get("name", "")),
-                            desc=str(item.get("desc", "")),
-                        )
-                    )
+        characters = self.parse_characters(data.get("characters") or [])
 
         # 情节节点：按数组顺序重排 index=1..N（容忍小模型漏字段）
         raw_beats = data.get("beats") or []

@@ -34,6 +34,27 @@ __all__ = [
 # 思考内容挤空正文（content 为空），故给定一个足够宽裕的默认值。
 DEFAULT_MAX_TOKENS: int = 4096
 
+#: 判定「本机回环」的主机名集合（SSH 隧道与本地模型服务都落在这里）
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+
+
+def _is_loopback(url: str) -> bool:
+    """判断 URL 是否指向本机回环地址。
+
+    Args:
+        url: 形如 ``http://127.0.0.1:8080/v1`` 的地址。
+
+    Returns:
+        指向本机回环返回 ``True``。
+    """
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOOPBACK_HOSTS
+
 
 class LLMError(Exception):
     """LLM 调用异常，携带错误码前缀，便于上层生成中文提示。"""
@@ -99,11 +120,16 @@ class OpenAICompatClient(LLMClient):
         """构造 openai SDK 客户端。"""
         from openai import OpenAI
 
-        return OpenAI(
-            base_url=self.base_url,
-            api_key=self.api_key or "sk-no-key",
-            timeout=timeout,
-        )
+        kwargs: dict = {
+            "base_url": self.base_url,
+            "api_key": self.api_key or "sk-no-key",
+            "timeout": timeout,
+        }
+        # 本机回环地址（localhost / 127.0.0.1 / SSH 隧道）绝不能走系统 HTTP 代理：
+        # 代理会把请求转给自身再报 502「upstream connect failed」，表现为「LLM 连不上」。
+        if _is_loopback(self.base_url):
+            kwargs["http_client"] = httpx.Client(trust_env=False, timeout=timeout)
+        return OpenAI(**kwargs)
 
     def _classify_error(self, exc: Exception) -> tuple[str, str]:
         """将底层异常分类为 (错误码, 中文信息)。"""
@@ -311,7 +337,8 @@ class OllamaClient(OpenAICompatClient):
         """请求 ``/api/tags`` 列出本地模型。"""
         url = f"{self.host}/api/tags"
         try:
-            response = httpx.get(url, timeout=10.0)
+            # 回环地址禁用系统代理（trust_env=False），否则代理会劫持本机请求
+            response = httpx.get(url, timeout=10.0, trust_env=not _is_loopback(url))
             response.raise_for_status()
         except httpx.ConnectError as exc:
             raise LLMError(

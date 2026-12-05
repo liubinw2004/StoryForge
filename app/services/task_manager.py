@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 import time
 import uuid
@@ -38,6 +39,8 @@ from app.models.schemas import (
 from app.services.first_frame_chain import FirstFrameChain
 from app.services.llm_client import build_llm_client
 from app.services.video_generator import VideoGenerator
+from app.services.voice_generator import VoiceGenerator, VoiceRef
+from app.services.voice_scorer import VoiceScorer
 from app.utils.ffmpeg_utils import concat_videos, export_from_edl, probe_duration
 from app.utils.logger import format_task_log, get_logger
 from app.utils.paths import Paths
@@ -53,11 +56,12 @@ class StageName:
 
     STORY = "story"
     SCRIPT = "script"
+    VOICE = "voice"          # 增量：逐镜配音 + 声纹校验
     DIRECTOR = "director"
     CONCAT = "concat"
     CRITIC = "critic"
 
-    ALL: tuple[str, ...] = ("story", "script", "director", "concat", "critic")
+    ALL: tuple[str, ...] = ("story", "script", "voice", "director", "concat", "critic")
 
 
 class NormalizedClip(NamedTuple):
@@ -370,17 +374,385 @@ class TaskManager:
             self._write_json(out_dir / "script.json", script.model_dump(mode="json"))
             self.append_log(task_id, f"已生成脚本《{script.title}》，共 {len(script.shots)} 个镜头")
 
+            # ---------------- 阶段 3：voice（逐镜配音 + 声纹校验） ---------------- #
+            # 必须在 director 之前：配音时长决定镜头时长，避免「台词说不完」。
+            if not self._run_voice_stage(task_id):
+                return
+
             # ---------------- 人工确认门（review=true 时挂起等待确认） ---------------- #
             if request.review:
                 self.set_state(task_id, TaskState.AWAITING_REVIEW)
                 self.append_log(task_id, "脚本已生成，等待人工确认分镜后再生成视频")
                 return
 
-            # ---------------- 阶段 3：director（等待初始图 + 逐段确认） ---------------- #
+            # ---------------- 阶段 4：director（等待初始图 + 逐段确认） ---------------- #
             self._init_director_stage(task_id)
         except Exception as exc:  # 兜底：任何未预期异常都不让后台线程静默死亡
             _log.exception("[pipeline:%s] 任务异常", task_id)
             self._fail(task_id, f"任务异常：{exc}")
+
+    # ------------------------------------------------------------------ #
+    # 阶段 3：配音（人声一致性增量）
+    # ------------------------------------------------------------------ #
+    def _run_voice_stage(self, task_id: str) -> bool:
+        """逐镜配音并做声纹校验。
+
+        流程：按 ``shot.speaker`` 查角色音色锚点 → 生成 N 个候选（Best-of-N）
+        → 声纹打分选最像的 → 低于拒绝阈值则整批重生成一次。
+
+        **失败不终止任务**：配音是增强项，失败时降级为「无声视频」继续流水线，
+        并在日志与 ``record`` 中标注，避免因配音服务不可用而无法出片。
+
+        Args:
+            task_id: 任务 ID。
+
+        Returns:
+            ``True`` 继续后续阶段；``False`` 任务已终止。
+        """
+        record = self._records.get(task_id)
+        if record is None or record.script is None:
+            return True
+
+        script = record.script
+        config = record.config
+        out_dir = record.directory
+        shots = [s for s in script.shots if s.dialogue and s.dialogue.strip()]
+        total = len(script.shots)
+
+        self.update_stage(
+            task_id, StageName.VOICE, TaskState.RUNNING, f"配音中（0/{total}）"
+        )
+
+        if not shots:
+            self.update_stage(task_id, StageName.VOICE, TaskState.SUCCESS, "无对白，跳过", 0.0)
+            self.append_log(task_id, "脚本无对白，跳过配音阶段")
+            return True
+
+        started = time.perf_counter()
+        gen = VoiceGenerator(config)
+        scorer = VoiceScorer() if config.voice_consistency_lock else None
+        # Mock 模式无从校验声纹，跳过打分（voice_sim 恒 1.0）
+        if scorer is not None and config.voice_provider.value == "mock":
+            scorer = None
+
+        audio_dir = out_dir / "audio"
+        audio_dir.mkdir(parents=True, exist_ok=True)
+        char_map = {c.name: c for c in script.characters}
+
+        results: dict[str, dict] = {}
+        for index, shot in enumerate(script.shots, 1):
+            self.update_stage(
+                task_id, StageName.VOICE, TaskState.RUNNING,
+                f"配音中（{index}/{total}）",
+            )
+            if not shot.dialogue or not shot.dialogue.strip():
+                continue
+
+            character = char_map.get(shot.speaker) if shot.speaker else None
+            voice_ref = VoiceGenerator.resolve_voice_ref(character, config)
+
+            # 兜底链：角色未分配音色 → 默认音色 → 首个角色。
+            # LLM 生成的角色不带 voice_id，不兜底的话 VoxCPM2 会报 VOICE_REF_MISSING。
+            if voice_ref.is_empty():
+                if config.default_voice_id:
+                    voice_ref = VoiceRef(voice_id=config.default_voice_id)
+                    who = shot.speaker or "旁白"
+                    self.append_log(
+                        task_id, f"{shot.shot_id} {who} 未分配音色，使用默认音色"
+                    )
+                elif script.characters:
+                    voice_ref = VoiceGenerator.resolve_voice_ref(script.characters[0], config)
+                    who = shot.speaker or "旁白"
+                    self.append_log(
+                        task_id, f"{shot.shot_id} {who} 未配置音色，复用首个角色音色"
+                    )
+
+            # 只有 voice_id 时声纹无从比对、Best-of-N 会退化成单候选；
+            # 从音色库补出 preview.wav 作为参考音频，让校验与择优真正生效。
+            if voice_ref.voice_id and not voice_ref.ref_wav:
+                ref_wav, ref_text = gen.resolve_ref_wav(voice_ref.voice_id)
+                if ref_wav:
+                    voice_ref = VoiceRef(
+                        voice_id=voice_ref.voice_id,
+                        ref_wav=ref_wav,
+                        ref_text=ref_text,
+                        voice_card=voice_ref.voice_card,
+                    )
+
+            try:
+                info = self._voice_one_shot(
+                    gen, scorer, shot, voice_ref, audio_dir, config
+                )
+            except Exception as exc:  # noqa: BLE001 - 配音失败不应中断出片
+                _log.warning("[pipeline:%s] %s 配音失败：%s", task_id, shot.shot_id, exc)
+                self.append_log(task_id, f"{shot.shot_id} 配音失败（跳过）：{exc}")
+                continue
+
+            results[shot.shot_id] = info
+            self.append_log(
+                task_id,
+                f"{shot.shot_id} 配音完成（{info['duration']:.1f}s，"
+                f"声纹 {info['sim']:.2f}，候选 {info['candidates']}）",
+            )
+
+        # 写回 ShotResult，并按配音时长修正镜头时长
+        self._apply_voice_results(task_id, script, results)
+
+        elapsed = time.perf_counter() - started
+        ok_count = len(results)
+        if ok_count == 0:
+            self.update_stage(
+                task_id, StageName.VOICE, TaskState.FAILED, "全部失败（降级无声）", elapsed
+            )
+            self.append_log(task_id, "配音全部失败，成片将无声（不影响出片）")
+            return True
+
+        self.update_stage(
+            task_id, StageName.VOICE, TaskState.SUCCESS,
+            f"{ok_count}/{len(shots)} 镜已配音", elapsed,
+        )
+        return True
+
+    def _voice_one_shot(
+        self,
+        gen: VoiceGenerator,
+        scorer: VoiceScorer | None,
+        shot,
+        voice_ref: VoiceRef,
+        audio_dir,
+        config,
+    ) -> dict:
+        """单镜配音：Best-of-N 生成 + 声纹择优 + 必要时重生成。
+
+        Args:
+            gen: 配音门面。
+            scorer: 声纹评分器；``None`` 表示跳过校验。
+            shot: 镜头定义。
+            voice_ref: 音色锚点。
+            audio_dir: 音频输出目录。
+            config: 全局配置。
+
+        Returns:
+            含 ``path`` / ``duration`` / ``sim`` / ``candidates`` 的字典。
+
+        Raises:
+            Exception: 配音适配器抛出的错误。
+        """
+        n = config.voice_best_of_n
+        # 无声纹校验时生成 1 个即可（Best-of-N 失去意义）
+        rounds = 1 if scorer is None or not voice_ref.ref_wav else n
+        # 至少跑 1 轮；首轮全被拒时再补 1 轮
+        max_rounds = 2 if rounds > 1 else 1
+
+        best: tuple[float, str] | None = None
+        total_candidates = 0
+
+        for round_index in range(max_rounds):
+            # 先把这一轮候选全部生成，再一次性批量打分：
+            # 声纹打分单次要加载 85MB 模型（约 2 分钟），逐个打分会超时。
+            paths: list[str] = []
+            for cand in range(rounds):
+                out_wav = audio_dir / f"{shot.shot_id}_r{round_index}_{cand}.wav"
+                paths.append(gen.generate(shot.dialogue, voice_ref, str(out_wav)))
+                total_candidates += 1
+
+            if scorer is None:
+                # Mock 模式 / 关闭校验：无从打分，直接采纳第一个候选
+                best = (1.0, paths[0])
+                break
+
+            sims = scorer.score_many([(voice_ref.ref_wav, p) for p in paths])
+
+            # 全都无法判定（过短/环境缺失）：不参与择优，直接采纳第一个
+            if all(s < 0 for s in sims):
+                best = (-1.0, paths[0])
+                break
+
+            for sim, path in zip(sims, paths):
+                if sim < 0:
+                    continue
+                if best is None or sim > best[0]:
+                    best = (sim, path)
+
+            if best is None:
+                continue
+            verdict = scorer.judge(best[0], config.voice_sim_accept, config.voice_sim_reject)
+            if verdict != "reject":
+                break
+            _log.info(
+                "%s 声纹 %.3f 低于拒绝阈值 %.2f，重生成一批",
+                shot.shot_id, best[0], config.voice_sim_reject,
+            )
+
+        if best is None:
+            raise RuntimeError("未生成任何候选音频")
+
+        sim, path = best
+        # 择优后的音频重命名为稳定文件名，便于下游引用
+        final = audio_dir / f"{shot.shot_id}.wav"
+        if Path(path) != final:
+            Path(path).replace(final)
+
+        return {
+            "path": str(final),
+            "duration": VoiceGenerator.probe_duration(str(final)),
+            "sim": sim,
+            "candidates": total_candidates,
+        }
+
+    def _apply_voice_results(
+        self, task_id: str, script, results: dict[str, dict]
+    ) -> None:
+        """把配音结果写回 ``record.shots``，并按配音时长修正镜头时长。
+
+        镜头时长修正原则：配音时长向上取整并 +1 秒余量，下限 2 秒、上限 10 秒
+        （与 ``Config.shot_duration`` 的取值范围一致）。
+        """
+        record = self._records.get(task_id)
+        if record is None:
+            return
+
+        shots = self.get(task_id).shots if self.get(task_id) else []
+        if not shots:
+            shots = [
+                ShotResult(shot_id=s.shot_id, state=ShotState.WAITING)
+                for s in script.shots
+            ]
+
+        shot_map = {s.shot_id: s for s in script.shots}
+        for item in shots:
+            info = results.get(item.shot_id)
+            if not info:
+                continue
+            item.audio_path = self._rel_path(record.directory, info["path"])
+            item.audio_duration = info["duration"]
+            item.voice_sim = info["sim"]
+            item.voice_candidates = info["candidates"]
+            item.voice_speaker = shot_map[item.shot_id].speaker if item.shot_id in shot_map else ""
+
+            # 按配音时长修正镜头时长（voice 在 director 之前，此处修正才生效）
+            # 原则：**只延长、不缩短**。LLM 原定时长已考虑画面节奏，
+            # 因配音短就压缩会让镜头一闪而过；只有配音说不完时才必须延长。
+            if info["duration"] > 0:
+                needed = min(10, max(2, int(info["duration"]) + 1))
+                src = shot_map.get(item.shot_id)
+                if src is not None and needed > src.duration:
+                    _log.info(
+                        "%s 镜头时长 %ds -> %ds（配音 %.1fs 说不完，延长）",
+                        item.shot_id, src.duration, needed, info["duration"],
+                    )
+                    src.duration = needed
+
+        self.set_shots(task_id, shots)
+
+    @staticmethod
+    def _rel_path(base, path: str) -> str:
+        """把绝对路径转为任务相对正斜杠路径。"""
+        try:
+            return Path(path).resolve().relative_to(Path(base).resolve()).as_posix()
+        except (ValueError, OSError):
+            return Path(path).name
+
+    # ------------------------------------------------------------------ #
+    def _mux_voice_track(self, task_id: str, final_path: str) -> str:
+        """把各镜配音按顺序拼成一条音轨，混入成片。
+
+        **失败不终止任务**：混流失败时保留无声成片，仅记日志。
+
+        Args:
+            task_id: 任务 ID。
+            final_path: 已拼接好的无声成片路径。
+
+        Returns:
+            带音轨的成片路径；未配音或失败时返回原路径。
+        """
+        record = self._records.get(task_id)
+        if record is None:
+            return final_path
+        out_dir = record.directory
+
+        status = self.get(task_id)
+        shots = status.shots if status else []
+        # 按脚本镜头顺序取配音，保证与画面顺序一致
+        order = [s.shot_id for s in record.script.shots] if record.script else []
+        audio_map = {s.shot_id: s.audio_path for s in shots if s.audio_path}
+        ordered = [audio_map[sid] for sid in order if sid in audio_map]
+
+        if not ordered:
+            self.append_log(task_id, "无配音文件，成片保持无声")
+            return final_path
+
+        audio_paths = [str(out_dir / p) for p in ordered]
+        missing = [p for p in audio_paths if not Path(p).exists()]
+        if missing:
+            self.append_log(task_id, f"{len(missing)} 个配音文件缺失，成片保持无声")
+            return final_path
+
+        try:
+            from app.utils.ffmpeg_utils import mux_audio
+
+            # 先把各镜配音拼成一条总音轨
+            merged = out_dir / "voice_track.wav"
+            self._concat_audio(audio_paths, str(merged))
+
+            muxed = out_dir / "final_video_with_voice.mp4"
+            result = mux_audio(final_path, str(merged), str(muxed))
+        except Exception as exc:  # noqa: BLE001 - 混流失败不应中断出片
+            _log.warning("[pipeline:%s] 音轨混流失败：%s", task_id, exc)
+            self.append_log(task_id, f"音轨混流失败，成片保持无声：{exc}")
+            return final_path
+
+        self.append_log(
+            task_id, f"已混入 {len(audio_paths)} 段配音 -> final_video_with_voice.mp4"
+        )
+        return result
+
+    def _concat_audio(self, audio_paths: list[str], out_wav: str) -> str:
+        """用 concat demuxer 把多段配音拼成一条音轨（无损）。
+
+        Args:
+            audio_paths: 音频路径列表（按顺序）。
+            out_wav: 输出路径。
+
+        Returns:
+            落盘后的绝对路径。
+
+        Raises:
+            FFmpegError: 拼接失败。
+        """
+        import tempfile
+
+        from app.utils.ffmpeg_utils import FFmpegError, _require_ffmpeg, _run
+        from app.utils.responses import ErrorCode
+
+        if not audio_paths:
+            raise FFmpegError(ErrorCode.FFM_CONCAT_FAILED, "没有可拼接的配音")
+
+        out_abs = str(Path(out_wav).resolve())
+        Path(out_abs).parent.mkdir(parents=True, exist_ok=True)
+        exe = _require_ffmpeg()
+
+        workdir = tempfile.mkdtemp(prefix="storyforge_audio_")
+        try:
+            list_file = Path(workdir) / "audio_list.txt"
+            lines = []
+            for path in audio_paths:
+                safe = str(Path(path).resolve()).replace("\\", "/").replace("'", "'\\''")
+                lines.append(f"file '{safe}'")
+            list_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            proc = _run(
+                [exe, "-y", "-hide_banner", "-loglevel", "error",
+                 "-f", "concat", "-safe", "0", "-i", str(list_file),
+                 "-c", "copy", out_abs],
+                timeout=300,
+            )
+            if proc.returncode != 0 or not Path(out_abs).exists():
+                detail = (proc.stderr or proc.stdout or "").strip()[-300:]
+                raise FFmpegError(ErrorCode.FFM_CONCAT_FAILED, f"配音拼接失败：{detail}")
+            return out_abs
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
 
     # ------------------------------------------------------------------ #
     # 阶段 3：导演（串行首帧链：等待初始图 → 逐段确认 → 收尾）
@@ -396,10 +768,22 @@ class TaskManager:
             return
         script = record.script
         total = len(script.shots)
-        self.set_shots(
-            task_id,
-            [ShotResult(shot_id=shot.shot_id, state=ShotState.WAITING) for shot in script.shots],
-        )
+        # 保留已生成的配音信息：voice 阶段在 director 之前跑过，
+        # 直接用全新 ShotResult 覆盖会把 audio_path / voice_sim 全丢掉。
+        existing = {s.shot_id: s for s in (self.get(task_id).shots if self.get(task_id) else [])}
+        rebuilt: list[ShotResult] = []
+        for shot in script.shots:
+            prev = existing.get(shot.shot_id)
+            if prev is not None:
+                # 视频字段也要清：分镜可能已改，旧视频不再对应当前脚本
+                prev.video_path = None
+                prev.frame_path = None
+                prev.error = None
+                prev.state = ShotState.WAITING
+                rebuilt.append(prev)
+            else:
+                rebuilt.append(ShotResult(shot_id=shot.shot_id, state=ShotState.WAITING))
+        self.set_shots(task_id, rebuilt)
         self.update_stage(
             task_id, StageName.DIRECTOR, TaskState.RUNNING, f"等待上传初始图（共 {total} 段）"
         )
@@ -542,6 +926,11 @@ class TaskManager:
         )
         self.append_log(task_id, f"视频拼接完成：final_video.mp4（约 {duration:.1f}s）")
 
+        # ---------------- 阶段 4b：音轨混流（人声一致性增量） ---------------- #
+        # 刻意放在 concat 之后单独执行：既有测试用 `lambda p, o: o` mock 了
+        # concat_videos（两位置参数），改它的调用签名会让这些测试失败。
+        final_path = self._mux_voice_track(task_id, final_path)
+
         # ---------------- 阶段 5：CriticAgent ---------------- #
         shots = self.get(task_id).shots if self.get(task_id) else []
         self.update_stage(task_id, StageName.CRITIC, TaskState.RUNNING, "质量评估中")
@@ -665,6 +1054,12 @@ class TaskManager:
             new_story = request.story if request is not None else None
             rerun_script = new_story is not None and new_story != record.story
 
+            # 音色相关变更（角色音色锚点 / 镜头说话人与台词）→ 需重跑配音。
+            # voice 阶段在确认门之前已跑过，用户在确认区改音色后必须重配，否则成片音轨是旧的。
+            rerun_voice = False
+            if not rerun_script and request is not None and request.script is not None:
+                rerun_voice = self._voice_inputs_changed(record.script, request.script)
+
             # —— 先校验后落盘：任何 CFG_INVALID 都不改变任务状态 —— #
             if not rerun_script and request is not None and request.script is not None:
                 self._validate_script(request.script)
@@ -686,12 +1081,49 @@ class TaskManager:
 
         thread = threading.Thread(
             target=self.resume_after_review,
-            args=(task_id, request_snapshot, config, rerun_script),
+            args=(task_id, request_snapshot, config, rerun_script, rerun_voice),
             daemon=True,
             name=f"storyforge-resume-{task_id}",
         )
         thread.start()
         return TaskState.RUNNING.value, rerun_script
+
+    @staticmethod
+    def _voice_inputs_changed(old, new) -> bool:
+        """判定两次脚本之间「影响配音结果」的输入是否变化。
+
+        只比对配音真正消费的字段，避免用户只改 ``prompt`` / ``camera`` / ``duration``
+        时白白重跑 Best-of-N（那要花几分钟）。
+
+        Args:
+            old: 原脚本（可能为 ``None``）。
+            new: 人工编辑后的脚本。
+
+        Returns:
+            有变更返回 ``True``。
+        """
+        if old is None:
+            return True
+
+        def voice_key(char) -> tuple:
+            return (
+                getattr(char, "voice_id", ""),
+                getattr(char, "voice_ref_wav", ""),
+                getattr(char, "voice_ref_text", ""),
+                getattr(char, "voice_card", ""),
+            )
+
+        old_chars = {c.name: voice_key(c) for c in old.characters}
+        new_chars = {c.name: voice_key(c) for c in new.characters}
+        if old_chars != new_chars:
+            return True
+
+        def shot_key(shot) -> tuple:
+            return (shot.shot_id, shot.speaker or "", shot.dialogue or "")
+
+        old_shots = {s.shot_id: shot_key(s) for s in old.shots}
+        new_shots = {s.shot_id: shot_key(s) for s in new.shots}
+        return old_shots != new_shots
 
     def resume_after_review(
         self,
@@ -699,6 +1131,7 @@ class TaskManager:
         request: PipelineRunRequest | None,
         config: Config,
         rerun_script: bool,
+        rerun_voice: bool = False,
     ) -> None:
         """确认后在后台线程原地续跑（``story`` 变更时先重跑脚本，再走 3–5 阶段）。
 
@@ -707,6 +1140,7 @@ class TaskManager:
             request: 首跑的运行请求快照（提供风格 / 镜头数 / 时长等参数）。
             config: 配置快照。
             rerun_script: 是否需要按新剧情重跑 ``ScriptAgent``。
+            rerun_voice: 是否需要重跑配音（音色锚点 / 说话人 / 台词变更）。
         """
         record = self._records.get(task_id)
         if record is None or request is None:
@@ -751,6 +1185,15 @@ class TaskManager:
                 )
             else:
                 self.append_log(task_id, "已确认分镜，开始生成视频")
+
+            # 脚本重跑后台词已变，配音必须重做；音色锚点/说话人变更时也要重做。
+            # 注意：此处不可无条件调用 _run_voice_stage——配音已在确认门前跑过，
+            # 重复执行会浪费 Best-of-N 的生成开销。
+            if rerun_script or rerun_voice:
+                if not rerun_script:
+                    self.append_log(task_id, "检测到音色或台词变更，重新配音")
+                if not self._run_voice_stage(task_id):
+                    return
 
             self._init_director_stage(task_id)
         except Exception as exc:  # 兜底：续跑线程不得静默死亡

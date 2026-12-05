@@ -6,7 +6,7 @@
   "use strict";
 
   var POLL_INTERVAL = 1000; // 前端每 1000ms 轮询一次 /status
-  var STAGE_KEYS = ["story", "script", "director", "concat", "critic"];
+  var STAGE_KEYS = ["story", "script", "voice", "director", "concat", "critic"];
   var DOT_COUNT = 6;
 
   var EXAMPLES = [
@@ -42,10 +42,8 @@
     story: null,
     script: null,
     report: null,
-    finalReady: false,
     editClips: [],        // 当前剪辑方案（时间轴片段数据）
     editOriginal: [],     // 重建剪辑时用于「重置」的原始快照
-    exported: null,       // 最近一次导出结果
     editDraftTimer: null, // 剪辑方案草稿保存的防抖定时器
     restoring: false,     // 是否处于「刷新后恢复」流程中
     zoom: 1,              // 时间轴缩放系数（P1 预留，默认 1）
@@ -54,7 +52,10 @@
     clipLayout: [],       // 每个片段在轨道上的像素布局：[{index,left,width}]
     reviewActive: false,  // 是否已进入分镜确认模式（避免每秒轮询覆盖用户编辑）
     chain: null,          // 串行首帧链状态（{segments, current_index, initial_frame, ...}）
-    chainStarted: false   // 是否已上传初始图（决定是否显示上传区）
+    chainStarted: false,  // 是否已上传初始图（决定是否显示上传区）
+    voices: [],           // 配音服务已注册的音色列表
+    pendingDefaultVoice: "",   // 配置里的默认音色（等音色列表异步回来后再选中）
+    pendingNarratorVoice: ""   // 配置里的旁白音色（同上）
   };
 
   // 时间轴换算常量（见增量设计 §4.3）
@@ -74,37 +75,22 @@
     el._timer = setTimeout(function () { el.classList.add("hidden"); }, 3800);
   }
 
-  async function apiGet(url) {
-    var res = await fetch(url, { headers: { "Accept": "application/json" } });
+  async function apiRequest(method, url, body) {
+    var opts = { method: method, headers: { "Accept": "application/json" } };
+    if (method !== "GET") {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body || {});
+    }
+    var res = await fetch(url, opts);
     var json = null;
     try { json = await res.json(); } catch (e) { json = null; }
     if (!json) throw new Error("服务返回了非 JSON 响应（HTTP " + res.status + "）");
     return json;
   }
 
-  async function apiPost(url, body) {
-    var res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json" },
-      body: JSON.stringify(body || {})
-    });
-    var json = null;
-    try { json = await res.json(); } catch (e) { json = null; }
-    if (!json) throw new Error("服务返回了非 JSON 响应（HTTP " + res.status + "）");
-    return json;
-  }
-
-  async function apiPut(url, body) {
-    var res = await fetch(url, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "Accept": "application/json" },
-      body: JSON.stringify(body || {})
-    });
-    var json = null;
-    try { json = await res.json(); } catch (e) { json = null; }
-    if (!json) throw new Error("服务返回了非 JSON 响应（HTTP " + res.status + "）");
-    return json;
-  }
+  function apiGet(url) { return apiRequest("GET", url); }
+  function apiPost(url, body) { return apiRequest("POST", url, body); }
+  function apiPut(url, body) { return apiRequest("PUT", url, body); }
 
   /* --------------------- 任务记忆（刷新后恢复） --------------------- */
   var LS_TASK = "storyforge_task_id";
@@ -169,12 +155,36 @@
       rh_duration_field_name: $("rhDurationFieldName").value.trim(),
       rh_seed_node_id: $("rhSeedNodeId").value.trim(),
       rh_seed_field_name: $("rhSeedFieldName").value.trim(),
+      // ---- 人声一致性增量 ----
+      voice_provider: selectedRadio("voice_provider"),
+      voice_base_url: $("voiceBaseUrl").value.trim(),
+      voice_consistency_lock: $("voiceConsistencyLock").checked,
+      voice_best_of_n: clampInt($("voiceBestOfN").value, 1, 8, 4),
+      voice_sim_accept: clampFloat($("voiceSimAccept").value, 0, 1, 0.65),
+      voice_sim_reject: clampFloat($("voiceSimReject").value, 0, 1, 0.55),
+      voice_cfg_value: clampFloat($("voiceCfgValue").value, 0, 10, 1.0),
+      voice_inference_timesteps: clampInt($("voiceInferenceTimesteps").value, 1, 100, 10),
+      default_voice_id: $("defaultVoiceId").value,
+      narrator_voice_id: $("narratorVoiceId").value,
       resolution: $("resolutionSelect").value,
       style: $("styleSelect").value,
       shot_count: parseInt($("shotCountSelect").value, 10) || 4,
       shot_duration: parseInt($("shotDurationSelect").value, 10) || 4,
       skip_video_eval: $("skipVideoEval").checked
     };
+  }
+
+  /* 数值兜底：输入框被清空或越界时回退到默认值，避免后端 422 */
+  function clampInt(raw, min, max, fallback) {
+    var n = parseInt(raw, 10);
+    if (isNaN(n)) { return fallback; }
+    return Math.max(min, Math.min(max, n));
+  }
+
+  function clampFloat(raw, min, max, fallback) {
+    var n = parseFloat(raw);
+    if (isNaN(n)) { return fallback; }
+    return Math.max(min, Math.min(max, n));
   }
 
   function applyConfig(cfg) {
@@ -215,6 +225,23 @@
     $("shotDurationSelect").value = String(cfg.shot_duration || 4);
     $("skipVideoEval").checked = !!cfg.skip_video_eval;
 
+    // ---- 人声一致性增量 ----
+    var voiceProvider = cfg.voice_provider || "mock";
+    document.querySelectorAll('input[name="voice_provider"]').forEach(function (el) {
+      el.checked = (el.value === voiceProvider);
+    });
+    $("voiceBaseUrl").value = cfg.voice_base_url || "http://127.0.0.1:8100";
+    $("voiceConsistencyLock").checked = cfg.voice_consistency_lock !== false;
+    $("voiceBestOfN").value = (cfg.voice_best_of_n == null ? 4 : Number(cfg.voice_best_of_n));
+    $("voiceSimAccept").value = (cfg.voice_sim_accept == null ? 0.65 : Number(cfg.voice_sim_accept));
+    $("voiceSimReject").value = (cfg.voice_sim_reject == null ? 0.55 : Number(cfg.voice_sim_reject));
+    $("voiceCfgValue").value = (cfg.voice_cfg_value == null ? 1.0 : Number(cfg.voice_cfg_value));
+    $("voiceInferenceTimesteps").value =
+      (cfg.voice_inference_timesteps == null ? 10 : Number(cfg.voice_inference_timesteps));
+    // 音色下拉：先记下待选值，等音色列表拉回来后再选中（列表是异步的）
+    state.pendingDefaultVoice = cfg.default_voice_id || "";
+    state.pendingNarratorVoice = cfg.narrator_voice_id || "";
+
     syncModeUI();
   }
 
@@ -239,6 +266,15 @@
       el.disabled = isMock;
     });
     $("videoConfigFields").style.opacity = isMock ? "0.55" : "1";
+
+    // 配音：Mock 模式下无需调参，整块置灰（但不下拉清空，避免切回来丢配置）
+    var voiceProvider = selectedRadio("voice_provider");
+    var voiceMock = (voiceProvider === "mock");
+    $("voiceConfigFields").querySelectorAll("input, select, button").forEach(function (el) {
+      el.disabled = voiceMock;
+    });
+    $("voiceConfigFields").style.opacity = voiceMock ? "0.55" : "1";
+    $("refreshVoicesBtn").classList.toggle("hidden", voiceMock);
   }
 
   /* --------------------------- 配置读取/保存 --------------------------- */
@@ -250,6 +286,10 @@
     } catch (e) {
       toast("读取配置失败：" + e.message, "err");
     }
+    // 音色库要在配置应用之后拉：applyConfig 会记下待选音色，
+    // fillVoiceOptions 再据此选中（列表本身是异步的）
+    fillVoiceOptions([]);
+    if (selectedRadio("voice_provider") !== "mock") { await refreshVoices(true); }
   }
 
   async function saveConfig(silent) {
@@ -318,6 +358,71 @@
     });
   }
 
+  /* --------------------------- 配音：连通性测试 / 音色库 --------------------------- */
+  async function testVoice() {
+    setStatusLight("测试中…", "light-run");
+    try {
+      var res = await apiPost("/api/config/test-voice", collectConfig());
+      var data = res.data || {};
+      if (data.ok) {
+        setStatusLight("配音接口就绪", "light-ok");
+        toast(data.message || "配音接口就绪", "ok");
+      } else {
+        setStatusLight("配音接口未就绪", "light-err");
+        toast(data.message || res.error || "配音接口不可用", "err");
+      }
+    } catch (e) {
+      setStatusLight("配音接口未就绪", "light-err");
+      toast("测试失败：" + e.message, "err");
+    }
+  }
+
+  /* 填充音色下拉：保留「（未指定）」空项，选中值优先用待选值，其次保留原选择 */
+  function fillVoiceOptions(voices) {
+    var targets = [
+      { el: $("defaultVoiceId"), pending: state.pendingDefaultVoice, empty: "（未指定）" },
+      { el: $("narratorVoiceId"), pending: state.pendingNarratorVoice, empty: "（复用默认音色）" }
+    ];
+    targets.forEach(function (t) {
+      var current = t.pending || t.el.value || "";
+      t.el.innerHTML = "";
+      var blank = document.createElement("option");
+      blank.value = "";
+      blank.textContent = t.empty;
+      t.el.appendChild(blank);
+      (voices || []).forEach(function (v) {
+        var opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.name ? v.name + "（" + v.id + "）" : v.id;
+        t.el.appendChild(opt);
+      });
+      // 列表里没有待选值时（服务音色被删）退回空，避免选中不存在的音色
+      var exists = Array.prototype.some.call(t.el.options, function (o) { return o.value === current; });
+      t.el.value = exists ? current : "";
+      t.pending = "";
+    });
+  }
+
+  async function refreshVoices(silent) {
+    try {
+      var res = await apiGet("/api/config/voices");
+      var data = res.data || {};
+      state.voices = data.voices || [];
+      fillVoiceOptions(state.voices);
+      if (!silent) {
+        if (state.voices.length) {
+          toast("已加载 " + state.voices.length + " 个音色", "ok");
+        } else {
+          toast(data.message || "未获取到音色（确认配音服务已启动）", "info");
+        }
+      }
+    } catch (e) {
+      state.voices = [];
+      fillVoiceOptions([]);
+      if (!silent) { toast("音色列表获取失败：" + e.message, "err"); }
+    }
+  }
+
   async function refreshOllamaModels() {
     try {
       var res = await apiGet("/api/config/ollama-models");
@@ -375,7 +480,6 @@
         return;
       }
       state.taskId = res.data.task_id;
-      state.finalReady = false;
       rememberTask(state.taskId);
       $("viewStoryBtn").disabled = true;
       $("viewScriptBtn").disabled = true;
@@ -468,7 +572,6 @@
     if (hasSuccess && status.stages && status.stages.concat && status.stages.concat.state === "success") {
       var url = "/api/pipeline/" + state.taskId + "/video/final_video.mp4";
       $("finalVideo").src = url;
-      state.finalReady = true;
       $("downloadFinalBtn").disabled = false;
       $("finalMeta").textContent = "可播放/下载（" + (status.output_dir || "") + "/final_video.mp4）";
 
@@ -557,7 +660,7 @@
       var stage = document.querySelector('.stage[data-stage="' + key + '"]');
       stage.setAttribute("data-state", "pending");
       stage.querySelector("[data-detail]").textContent = "等待中";
-      renderDots(stage.querySelector("[data-dots]"), 0, "pending");
+      renderDots(stage.querySelector("[data-dots]"), 0);
     });
     $("shotsRow").innerHTML = "";
     $("logBox").textContent = "（暂无日志）";
@@ -573,7 +676,6 @@
     state.story = null;
     state.editClips = [];
     state.editOriginal = [];
-    state.exported = null;
     state.selectedClip = null;
     state.playheadX = 0;
     state.clipLayout = [];
@@ -596,7 +698,7 @@
     $("playEditBtn").disabled = true;
   }
 
-  function renderDots(container, filled, stateName) {
+  function renderDots(container, filled) {
     container.innerHTML = "";
     for (var i = 0; i < DOT_COUNT; i++) {
       var dot = document.createElement("span");
@@ -613,7 +715,7 @@
       stage.setAttribute("data-state", st.state);
       var filled = st.state === "success" || st.state === "failed" ? DOT_COUNT
         : st.state === "running" ? Math.floor(DOT_COUNT / 2) : 0;
-      renderDots(stage.querySelector("[data-dots]"), filled, st.state);
+      renderDots(stage.querySelector("[data-dots]"), filled);
       var detail = st.detail || "";
       if (st.elapsed) { detail += (detail ? " · " : "") + st.elapsed + "s"; }
       if (!detail) { detail = st.state === "pending" ? "等待中" : st.state; }
@@ -654,9 +756,30 @@
         stateLabel(shot.state) + '</span>' + shot.shot_id;
       item.appendChild(nameBox);
 
+      // 声纹相似度徽章：仅在有配音且可判定时显示
+      var sim = (shot.voice_sim == null ? 0 : Number(shot.voice_sim));
+      if (shot.audio_path && sim > 0) {
+        var badge = document.createElement("span");
+        var level = sim >= 0.65 ? "ok" : sim >= 0.55 ? "warn" : "bad";
+        badge.className = "voice-badge " + level;
+        badge.textContent = "声纹 " + sim.toFixed(2);
+        badge.title = "与参考音频的声纹相似度（候选 " + (shot.voice_candidates || 1) +
+          " 条）" + (shot.voice_speaker ? " · 说话人 " + shot.voice_speaker : "");
+        item.appendChild(badge);
+      }
+
       var btns = document.createElement("span");
       btns.className = "actions-row";
       btns.style.marginTop = "0";
+
+      if (shot.audio_path) {
+        var listen = document.createElement("button");
+        listen.className = "btn btn-mini btn-ghost";
+        listen.textContent = "试听";
+        listen.title = "试听该镜头配音";
+        listen.onclick = function () { playAudio(shot.audio_path); };
+        btns.appendChild(listen);
+      }
 
       if (shot.state === "success" && shot.video_path) {
         var play = document.createElement("button");
@@ -688,7 +811,6 @@
     });
 
     if (shots.length) {
-      var total = shots.reduce(function (sum, s) { return sum + (s.state === "success" ? 1 : 0); }, 0);
       $("shotSummary").textContent = "共 " + shots.length + " 镜头 · 成功 " + successCount + " 个";
     }
   }
@@ -719,6 +841,17 @@
     var url = "/api/pipeline/" + state.taskId + "/video/" + path;
     $("finalVideo").src = url;
     $("finalVideo").play().catch(function () { /* 自动播放可能被拦截 */ });
+    document.getElementById("section-preview").scrollIntoView({ behavior: "smooth" });
+  }
+
+  /* 试听单镜配音：复用预览区播放器（mp4 播放器同样能放音频轨） */
+  function playAudio(path) {
+    var url = "/api/pipeline/" + state.taskId + "/audio/" + path;
+    var player = $("finalVideo");
+    player.src = url;
+    player.play().catch(function () {
+      toast("浏览器拦截了自动播放，请手动点一下播放键", "info");
+    });
     document.getElementById("section-preview").scrollIntoView({ behavior: "smooth" });
   }
 
@@ -1561,7 +1694,6 @@
         $("editExportHint").textContent = "";
         return;
       }
-      state.exported = res.data;
       renderExportResult(res.data);
       $("editExportHint").textContent = "已导出 " + (res.data.clip_count || 0) + " 个片段";
       toast("导出成功：" + res.data.export_path, "ok");
@@ -1638,24 +1770,48 @@
   function buildVideoBlock(score) {
     score = score || {};
     var comments = score.comments || {};
-    return scoreBlock("视频保真度", score.total, [
+    var rows = [
       { label: "画面一致性", value: score.visual_consistency, comment: comments.visual_consistency, green: true },
       { label: "对白匹配", value: score.dialogue_match, comment: comments.dialogue_match, green: true },
       { label: "风格符合度", value: score.style_fidelity, comment: comments.style_fidelity, green: true }
-    ]);
+    ];
+    // 音色一致性由声纹模型实测聚合（非 LLM 打分），配音跳过时不展示
+    if (!score.voice_skipped) {
+      rows.push({
+        label: "音色一致性",
+        value: score.voice_consistency,
+        comment: comments.voice_consistency || "由声纹模型实测聚合，非 LLM 打分",
+        green: true
+      });
+    }
+    return scoreBlock("视频保真度", score.total, rows);
   }
 
   /* --------------------------- 剧情编辑 / 重新生成分镜 --------------------------- */
-  function fillStoryForm(story) {
-    story = story || {};
-    $("storyTitleInput").value = story.title || "";
-    $("storyGenreInput").value = story.genre || "";
-    $("storyLoglineInput").value = story.logline || "";
-    $("storySettingInput").value = story.setting || "";
-    $("storySynopsisInput").value = story.synopsis || "";
-    $("storyJson").textContent = JSON.stringify(story, null, 2);
+  // 「② 输入区」与「分镜确认区」共用同一套剧情字段，只是 DOM id 不同
+  var STORY_FIELD_IDS = {
+    form: {
+      title: "storyTitleInput", genre: "storyGenreInput", logline: "storyLoglineInput",
+      setting: "storySettingInput", synopsis: "storySynopsisInput",
+      chars: "storyCharsView", beats: "storyBeatsView"
+    },
+    review: {
+      title: "reviewTitle", genre: "reviewGenre", logline: "reviewLogline",
+      setting: "reviewSetting", synopsis: "reviewSynopsis",
+      chars: "reviewCharsView", beats: "reviewBeatsView"
+    }
+  };
 
-    var chars = $("storyCharsView");
+  function fillStoryFields(story, ids) {
+    $(ids.title).value = story.title || "";
+    $(ids.genre).value = story.genre || "";
+    $(ids.logline).value = story.logline || "";
+    $(ids.setting).value = story.setting || "";
+    $(ids.synopsis).value = story.synopsis || "";
+  }
+
+  function renderStoryViews(story, ids) {
+    var chars = $(ids.chars);
     chars.innerHTML = "";
     var charList = story.characters || [];
     if (charList.length) {
@@ -1669,7 +1825,7 @@
       chars.innerHTML = '<span class="ro-empty">（无）</span>';
     }
 
-    var beats = $("storyBeatsView");
+    var beats = $(ids.beats);
     beats.innerHTML = "";
     var beatList = story.beats || [];
     if (beatList.length) {
@@ -1685,29 +1841,45 @@
     }
   }
 
-  function clearStoryForm() {
-    ["storyTitleInput", "storyGenreInput", "storyLoglineInput",
-     "storySettingInput", "storySynopsisInput"].forEach(function (id) { $(id).value = ""; });
-    $("storyJson").textContent = "（尚未生成）";
-    $("storyCharsView").innerHTML = '<span class="ro-empty">（无）</span>';
-    $("storyBeatsView").innerHTML = '<span class="ro-empty">（无）</span>';
-    $("storyRerunHint").textContent = "";
+  function clearStoryFields(ids) {
+    [ids.title, ids.genre, ids.logline, ids.setting, ids.synopsis]
+      .forEach(function (id) { $(id).value = ""; });
+    $(ids.chars).innerHTML = '<span class="ro-empty">（无）</span>';
+    $(ids.beats).innerHTML = '<span class="ro-empty">（无）</span>';
   }
 
-  function buildStoryFromForm() {
+  function collectStory(ids) {
     var base = state.story || {};
     return {
-      title: $("storyTitleInput").value.trim() || "未命名故事",
-      logline: $("storyLoglineInput").value.trim(),
-      synopsis: $("storySynopsisInput").value.trim(),
-      setting: $("storySettingInput").value.trim(),
+      title: $(ids.title).value.trim() || "未命名故事",
+      logline: $(ids.logline).value.trim(),
+      synopsis: $(ids.synopsis).value.trim(),
+      setting: $(ids.setting).value.trim(),
       characters: base.characters || [],
       beats: base.beats || [],
-      genre: $("storyGenreInput").value.trim(),
+      genre: $(ids.genre).value.trim(),
       theme: base.theme || "",
       source_dialogue: base.source_dialogue || "",
       extra: base.extra || {}
     };
+  }
+
+  function fillStoryForm(story) {
+    story = story || {};
+    var ids = STORY_FIELD_IDS.form;
+    fillStoryFields(story, ids);
+    $("storyJson").textContent = JSON.stringify(story, null, 2);
+    renderStoryViews(story, ids);
+  }
+
+  function clearStoryForm() {
+    clearStoryFields(STORY_FIELD_IDS.form);
+    $("storyJson").textContent = "（尚未生成）";
+    $("storyRerunHint").textContent = "";
+  }
+
+  function buildStoryFromForm() {
+    return collectStory(STORY_FIELD_IDS.form);
   }
 
   async function rerunFromStory() {
@@ -1791,6 +1963,7 @@
     } catch (e) { /* ignore */ }
 
     fillReviewStory(state.story || {});
+    renderReviewVoiceAssign(state.script || {});
     renderReviewShots(state.script || {});
     document.getElementById("section-review").scrollIntoView({ behavior: "smooth" });
     toast("分镜已生成：请在「分镜确认区」核对/修改后确认生成视频", "info");
@@ -1802,50 +1975,15 @@
   }
 
   function clearReviewForm() {
-    ["reviewTitle", "reviewGenre", "reviewLogline",
-     "reviewSetting", "reviewSynopsis"].forEach(function (id) { $(id).value = ""; });
-    $("reviewCharsView").innerHTML = '<span class="ro-empty">（无）</span>';
-    $("reviewBeatsView").innerHTML = '<span class="ro-empty">（无）</span>';
+    clearStoryFields(STORY_FIELD_IDS.review);
     $("reviewShotList").innerHTML = "";
     $("reviewHint").textContent = "";
   }
 
   function fillReviewStory(story) {
     story = story || {};
-    $("reviewTitle").value = story.title || "";
-    $("reviewGenre").value = story.genre || "";
-    $("reviewLogline").value = story.logline || "";
-    $("reviewSetting").value = story.setting || "";
-    $("reviewSynopsis").value = story.synopsis || "";
-
-    var chars = $("reviewCharsView");
-    chars.innerHTML = "";
-    var charList = story.characters || [];
-    if (charList.length) {
-      charList.forEach(function (c) {
-        var line = document.createElement("span");
-        line.className = "ro-item";
-        line.textContent = "· " + (c.name || "（未命名）") + (c.desc ? "：" + c.desc : "");
-        chars.appendChild(line);
-      });
-    } else {
-      chars.innerHTML = '<span class="ro-empty">（无）</span>';
-    }
-
-    var beats = $("reviewBeatsView");
-    beats.innerHTML = "";
-    var beatList = story.beats || [];
-    if (beatList.length) {
-      beatList.forEach(function (b, i) {
-        var line = document.createElement("span");
-        line.className = "ro-item";
-        line.textContent = "· " + (b.index || i + 1) + ". " + (b.summary || "") +
-          (b.purpose ? "（" + b.purpose + "）" : "");
-        beats.appendChild(line);
-      });
-    } else {
-      beats.innerHTML = '<span class="ro-empty">（无）</span>';
-    }
+    fillStoryFields(story, STORY_FIELD_IDS.review);
+    renderStoryViews(story, STORY_FIELD_IDS.review);
   }
 
   function reviewField(labelText, field, value, isTextarea) {
@@ -1869,16 +2007,65 @@
     return wrap;
   }
 
+  /* 角色音色分配：每个角色一个下拉，值写回 state.script.characters[].voice_id */
+  function renderReviewVoiceAssign(script) {
+    var box = $("reviewVoiceAssign");
+    var hint = $("reviewVoiceHint");
+    box.innerHTML = "";
+    var chars = (script && script.characters) || [];
+    if (!chars.length) {
+      box.innerHTML = '<span class="ro-empty">（脚本无角色）</span>';
+      hint.textContent = "";
+      return;
+    }
+
+    chars.forEach(function (c, index) {
+      var row = document.createElement("label");
+      row.className = "voice-assign-row";
+      var name = document.createElement("span");
+      name.className = "voice-assign-name";
+      name.textContent = c.name || "（未命名）";
+      row.appendChild(name);
+
+      var sel = document.createElement("select");
+      sel.dataset.charIndex = String(index);
+      var blank = document.createElement("option");
+      blank.value = "";
+      blank.textContent = "（用默认音色）";
+      sel.appendChild(blank);
+      (state.voices || []).forEach(function (v) {
+        var opt = document.createElement("option");
+        opt.value = v.id;
+        opt.textContent = v.name ? v.name + "（" + v.id + "）" : v.id;
+        sel.appendChild(opt);
+      });
+      sel.value = c.voice_id || "";
+      row.appendChild(sel);
+      box.appendChild(row);
+    });
+
+    if (!state.voices.length) {
+      hint.textContent = "未加载到音色库：当前为 Mock 配音，或 VoxCPM2 服务未启动。" +
+        "留空则使用配置区的「默认音色」。";
+    } else {
+      hint.textContent = "已加载 " + state.voices.length + " 个音色。留空则使用配置区的「默认音色」。";
+    }
+  }
+
   function renderReviewShots(script) {
     var box = $("reviewShotList");
     box.innerHTML = "";
     var shots = (script && script.shots) || [];
     if (!shots.length) { box.innerHTML = '<div class="empty">尚无分镜</div>'; return; }
 
+    var charNames = ((script && script.characters) || []).map(function (c) { return c.name; })
+      .filter(function (n) { return !!n; });
+
     shots.forEach(function (shot) {
       var card = document.createElement("div");
       card.className = "review-shot";
       card.dataset.shotId = shot.shot_id || "";
+      card.dataset.sceneIndex = String(shot.scene_index || 0);
 
       var head = document.createElement("div");
       head.className = "review-shot-head";
@@ -1886,6 +2073,34 @@
       name.className = "review-shot-id";
       name.textContent = shot.shot_id || "(未命名)";
       head.appendChild(name);
+
+      // 说话人下拉：决定这条台词用哪个角色的音色
+      var spkLabel = document.createElement("label");
+      spkLabel.className = "inline-input";
+      spkLabel.appendChild(document.createTextNode("说话人"));
+      var spk = document.createElement("select");
+      spk.dataset.field = "speaker";
+      spk.className = "review-speaker";
+      var narr = document.createElement("option");
+      narr.value = "";
+      narr.textContent = "（旁白）";
+      spk.appendChild(narr);
+      charNames.forEach(function (n) {
+        var opt = document.createElement("option");
+        opt.value = n;
+        opt.textContent = n;
+        spk.appendChild(opt);
+      });
+      // LLM 可能给出脚本里不存在的说话人：补一个临时项避免被下拉静默改掉
+      if (shot.speaker && charNames.indexOf(shot.speaker) === -1) {
+        var extra = document.createElement("option");
+        extra.value = shot.speaker;
+        extra.textContent = shot.speaker + "（脚本无此角色）";
+        spk.appendChild(extra);
+      }
+      spk.value = shot.speaker || "";
+      spkLabel.appendChild(spk);
+      head.appendChild(spkLabel);
 
       var durLabel = document.createElement("label");
       durLabel.className = "inline-input";
@@ -1913,19 +2128,7 @@
   }
 
   function buildStoryFromReview() {
-    var base = state.story || {};
-    return {
-      title: $("reviewTitle").value.trim() || "未命名故事",
-      logline: $("reviewLogline").value.trim(),
-      synopsis: $("reviewSynopsis").value.trim(),
-      setting: $("reviewSetting").value.trim(),
-      characters: base.characters || [],
-      beats: base.beats || [],
-      genre: $("reviewGenre").value.trim(),
-      theme: base.theme || "",
-      source_dialogue: base.source_dialogue || "",
-      extra: base.extra || {}
-    };
+    return collectStory(STORY_FIELD_IDS.review);
   }
 
   function buildScriptFromReview() {
@@ -1944,15 +2147,38 @@
         action: get("action"),
         camera: get("camera"),
         dialogue: get("dialogue"),
+        // speaker / scene_index 必须回传：丢了 speaker 会让 voice 阶段把台词全当旁白
+        speaker: get("speaker"),
+        scene_index: parseInt(card.dataset.sceneIndex, 10) || 0,
         duration: (isNaN(durRaw) ? 0 : durRaw)
       });
     });
+
+    // 角色音色：把下拉选中的 voice_id 合并回原角色定义（保留 desc / lock_card 等字段）
+    var characters = (base.characters || []).map(function (c) { return c; });
+    var selects = $("reviewVoiceAssign").querySelectorAll("select[data-char-index]");
+    Array.prototype.forEach.call(selects, function (sel) {
+      var idx = parseInt(sel.dataset.charIndex, 10);
+      if (isNaN(idx) || !characters[idx]) { return; }
+      var ch = characters[idx];
+      characters[idx] = {
+        name: ch.name || "",
+        desc: ch.desc || "",
+        lock_card: ch.lock_card || "",
+        voice_card: ch.voice_card || "",
+        voice_id: sel.value || "",
+        voice_ref_wav: ch.voice_ref_wav || "",
+        voice_ref_text: ch.voice_ref_text || ""
+      };
+    });
+
     return {
       title: base.title || "未命名短剧",
       style: base.style || $("styleSelect").value,
-      characters: base.characters || [],
+      characters: characters,
       scene: base.scene || "",
       positions: base.positions || [],
+      scenes: base.scenes || [],
       shots: shots
     };
   }
@@ -2082,10 +2308,19 @@
     document.querySelectorAll('input[name="video_provider"]').forEach(function (el) {
       el.addEventListener("change", syncModeUI);
     });
+    document.querySelectorAll('input[name="voice_provider"]').forEach(function (el) {
+      el.addEventListener("change", function () {
+        syncModeUI();
+        // 切到 VoxCPM2 时才去拉音色库（Mock 模式没有音色概念）
+        if (selectedRadio("voice_provider") !== "mock") { refreshVoices(true); }
+      });
+    });
 
     $("refreshModelsBtn").addEventListener("click", refreshOllamaModels);
     $("testLlmBtn").addEventListener("click", testLlm);
     $("testVideoBtn").addEventListener("click", testVideo);
+    $("testVoiceBtn").addEventListener("click", testVoice);
+    $("refreshVoicesBtn").addEventListener("click", function () { refreshVoices(false); });
     $("saveConfigBtn").addEventListener("click", function () { saveConfig(false); });
     $("chainStartBtn").addEventListener("click", chainStart);
 

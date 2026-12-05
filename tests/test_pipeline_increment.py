@@ -39,9 +39,13 @@ class TestStageEnum(unittest.TestCase):
     """阶段枚举与前端一致（story 最前）。"""
 
     def test_stage_all_order(self) -> None:
+        # 增量：voice 阶段插在 script 与 director 之间（配音时长决定镜头时长）
         self.assertEqual(
-            StageName.ALL, ("story", "script", "director", "concat", "critic")
+            StageName.ALL, ("story", "script", "voice", "director", "concat", "critic")
         )
+
+    def test_voice_constant(self) -> None:
+        self.assertEqual(StageName.VOICE, "voice")
 
     def test_story_constant(self) -> None:
         self.assertEqual(StageName.STORY, "story")

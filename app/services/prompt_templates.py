@@ -7,8 +7,6 @@
 
 from __future__ import annotations
 
-import json
-
 __all__ = [
     "STYLE_LABELS",
     "style_label",
@@ -57,7 +55,8 @@ _SCRIPT_SCHEMA = """{
     {
       "shot_id": "shot_001",
       "scene_index": 0,
-      "dialogue": "本镜头对白（可含角色名前缀）",
+      "speaker": "说这句台词的角色名（必须与 characters 中的 name 完全一致；旁白填空串）",
+      "dialogue": "本镜头对白（不含角色名前缀）",
       "action": "本镜头画面动作描述（中文）",
       "camera": "运镜说明，如 中景，缓慢推进",
       "duration": 4,
@@ -414,8 +413,3 @@ def shots_summary(shots) -> str:
         detail = f"（{error}）" if error else ""
         lines.append(f"{index}. {shot.shot_id}: {state}{detail}")
     return "\n".join(lines) if lines else "（无镜头信息）"
-
-
-def pretty_json(data) -> str:
-    """把对象序列化为便于阅读的 JSON 字符串。"""
-    return json.dumps(data, ensure_ascii=False, indent=2)

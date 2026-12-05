@@ -12,8 +12,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from app.agents.base_agent import BaseAgent
 from app.models.enums import VideoProvider
 from app.models.schemas import Config, ScriptDocument, Shot
@@ -91,11 +89,3 @@ class DirectorAgent(BaseAgent):
             if card:
                 return card
         return str(getattr(script, "scene", "") or "").strip()
-
-    @staticmethod
-    def _to_task_relative(path: str, output_dir: Path) -> str:
-        """把绝对路径转换为相对任务目录的正斜杠路径（供前端拼接 URL）。"""
-        try:
-            return Path(path).resolve().relative_to(output_dir.resolve()).as_posix()
-        except ValueError:
-            return Path(path).name

@@ -54,6 +54,15 @@ class TestFrontendConsistency(unittest.TestCase):
         "rhSeedNodeId", "rhSeedFieldName",
     }
 
+    # 增量（人声一致性）：配音配置面板与确认区音色分配的 id，必须在 index.html 落盘。
+    VOICE_IDS = {
+        "voiceConfigFields", "voiceBaseUrl", "defaultVoiceId", "narratorVoiceId",
+        "refreshVoicesBtn", "voiceConsistencyLock", "voiceBestOfN",
+        "voiceInferenceTimesteps", "voiceSimAccept", "voiceSimReject",
+        "voiceCfgValue", "testVoiceBtn",
+        "reviewVoiceAssign", "reviewVoiceHint",
+    }
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = _HTML.read_text(encoding="utf-8")
@@ -66,7 +75,11 @@ class TestFrontendConsistency(unittest.TestCase):
         keys = re.findall(r"""["']([^"']+)["']""", match.group(1))
         self.assertEqual(cards, keys, f"卡片={cards} 与 STAGE_KEYS={keys} 不一致")
         self.assertEqual(keys[0], "story", "story 必须排在最前")
-        self.assertEqual(len(keys), 5)
+        # 人声一致性增量：voice 插在 script 之后、director 之前
+        # （配音时长决定镜头时长，必须先于视频生成）
+        self.assertEqual(len(keys), 6)
+        self.assertEqual(keys[:3], ["story", "script", "voice"])
+        self.assertEqual(keys[3], "director")
 
     def test_all_dollar_ids_exist_in_html(self) -> None:
         html_ids = set(_ID_ATTR_RE.findall(self.html))
@@ -124,10 +137,20 @@ class TestFrontendConsistency(unittest.TestCase):
         self.assertIn("editList", html_ids)
 
     def test_confirmation_card_does_not_carry_data_stage(self) -> None:
-        """确认区不得携带 ``data-stage``（护阶段卡片恒为 5、story 最前）。"""
+        """确认区不得携带 ``data-stage``（护阶段卡片恒为 6、story 最前）。"""
         cards = _DATA_STAGE_RE.findall(self.html)
-        self.assertEqual(len(cards), 5)
+        self.assertEqual(len(cards), 6)
         self.assertEqual(cards[0], "story")
+
+    def test_voice_config_ids_exist(self) -> None:
+        """人声一致性增量：配音配置与音色分配的 id 必须落盘 index.html。"""
+        html_ids = set(_ID_ATTR_RE.findall(self.html))
+        missing = sorted(i for i in self.VOICE_IDS if i not in html_ids)
+        self.assertEqual(missing, [], f"index.html 缺少配音 id：{missing}")
+
+    def test_voice_stage_card_exists(self) -> None:
+        """voice 阶段卡片必须在 index.html 落盘。"""
+        self.assertIn('data-stage="voice"', self.html)
 
 
 if __name__ == "__main__":

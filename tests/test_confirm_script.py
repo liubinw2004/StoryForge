@@ -215,8 +215,8 @@ class TestReviewFlagRouting(_Case):
         status = self.mgr.get(self.tid)
         self.assertEqual(status.state, TaskState.SUCCESS)
         self.assertEqual(len(status.shots), 2)
-        # 各阶段顺序执行且 story 最前（StageName.ALL 逐字不变）
-        self.assertEqual(list(status.stages.keys()), ["story", "script", "director", "concat", "critic"])
+        # 各阶段顺序执行且 story 最前（StageName.ALL）
+        self.assertEqual(list(status.stages.keys()), ["story", "script", "voice", "director", "concat", "critic"])
         self.assertEqual(status.stages["director"].state, TaskState.SUCCESS)
         self.assertEqual(status.stages["critic"].state, TaskState.SUCCESS)
 
@@ -226,9 +226,15 @@ class TestReviewFlagRouting(_Case):
         status = self.mgr.get(self.tid)
         self.assertEqual(status.state, TaskState.AWAITING_REVIEW)
         self.assertFalse(status.state.is_terminal, "awaiting_review 必须是非终态")
-        self.assertEqual(status.shots, [], "挂起时不应有镜头结果")
+        # 增量：voice 阶段在确认门前执行，故挂起时已有配音结果；
+        # 但**不得有任何镜头视频**（原断言 shots == [] 的真实意图）。
+        self.assertTrue(
+            all(s.video_path is None for s in status.shots),
+            "挂起时不应生成镜头视频",
+        )
         self.assertEqual(status.stages["story"].state, TaskState.SUCCESS)
         self.assertEqual(status.stages["script"].state, TaskState.SUCCESS)
+        self.assertEqual(status.stages["voice"].state, TaskState.SUCCESS)
         self.assertEqual(status.stages["director"].state, TaskState.PENDING)
         self.assertTrue((self.tmp / "script.json").exists(), "挂起前必须已落盘 script.json")
         self.assertFalse((self.tmp / "shots").exists(), "挂起时不应生成 shots/*.mp4")
@@ -345,7 +351,12 @@ class TestConfirmValidation(_Case):
                 TaskState.AWAITING_REVIEW,
                 "校验失败后必须仍停留在 awaiting_review",
             )
-            self.assertEqual(self.mgr.get(self.tid).shots, [])
+            # 增量：voice 阶段在确认门前已执行，配音结果存在属正常；
+            # 断言实质是「校验失败不得推进到生成视频」。
+            self.assertTrue(
+                all(s.video_path is None for s in self.mgr.get(self.tid).shots),
+                "校验失败后不应生成镜头视频",
+            )
 
     def test_empty_prompt_keeps_awaiting(self) -> None:
         """空 ``prompt`` → ``CFG_INVALID`` 且状态不变。"""

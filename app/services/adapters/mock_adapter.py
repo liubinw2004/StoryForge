@@ -28,25 +28,33 @@ class MockAdapter(VideoGeneratorInterface):
         ("0x334155", "0x64748B"),  # 石板灰 → 浅灰
     )
 
-    def generate(
+    def _render_placeholder(
         self,
         prompt: str,
-        image_ref: str | None,
         duration: int,
         size: str,
-        style: str,
         out_path: str,
+        default_header: str,
     ) -> str:
-        """生成占位视频。
+        """按提示词首行取色并调用 FFmpeg 生成占位视频（两个公开入口共用）。
 
-        ``prompt`` 约定：首行为镜头编号（如 ``SHOT 3 / 6``），其余为正文
-        （场景 / 对白 / 画面）。``image_ref`` 在本适配器中被忽略（视觉连续性
-        仍由上层抽取末帧并落盘以保证链路打通）。
+        Args:
+            prompt: 提示词（首行作为镜头编号，其余作为正文）。
+            duration: 时长（秒）。
+            size: 尺寸字符串，如 ``1280x720``。
+            out_path: 输出 mp4 绝对路径。
+            default_header: 提示词为空时使用的默认首行文字。
+
+        Returns:
+            落盘后的绝对路径。
+
+        Raises:
+            VideoError: FFmpeg 不可用或生成失败。
         """
         width, height = self._validate_params(duration, size, out_path)
 
         lines = [line.strip() for line in (prompt or "").splitlines() if line.strip()]
-        header = lines[0] if lines else "SHOT"
+        header = lines[0] if lines else default_header
         body = lines[1:] if len(lines) > 1 else []
 
         index = (abs(hash(header)) % len(self._PALETTE))
@@ -68,6 +76,23 @@ class MockAdapter(VideoGeneratorInterface):
             raise VideoError(exc.code, exc.message) from exc
         except Exception as exc:
             raise VideoError(ErrorCode.VID_GENERATE_FAILED, f"Mock 视频生成失败：{exc}") from exc
+
+    def generate(
+        self,
+        prompt: str,
+        image_ref: str | None,
+        duration: int,
+        size: str,
+        style: str,
+        out_path: str,
+    ) -> str:
+        """生成占位视频。
+
+        ``prompt`` 约定：首行为镜头编号（如 ``SHOT 3 / 6``），其余为正文
+        （场景 / 对白 / 画面）。``image_ref`` 在本适配器中被忽略（视觉连续性
+        仍由上层抽取末帧并落盘以保证链路打通）。
+        """
+        return self._render_placeholder(prompt, duration, size, out_path, "SHOT")
 
     def test_connection(self) -> dict:
         """Mock 模式只要 FFmpeg 可用即视为就绪。"""
@@ -109,28 +134,4 @@ class MockAdapter(VideoGeneratorInterface):
         Raises:
             VideoError: FFmpeg 不可用或生成失败。
         """
-        width, height = self._validate_params(duration, size, out_path)
-
-        lines = [line.strip() for line in (prompt or "").splitlines() if line.strip()]
-        header = lines[0] if lines else "SEGMENT"
-        body = lines[1:] if len(lines) > 1 else []
-
-        index = (abs(hash(header)) % len(self._PALETTE))
-        color0, color1 = self._PALETTE[index]
-
-        try:
-            return make_mock_video(
-                out_path,
-                header=header,
-                body_lines=body,
-                duration=int(duration),
-                width=width,
-                height=height,
-                fps=24,
-                color0=color0,
-                color1=color1,
-            )
-        except FFmpegError as exc:
-            raise VideoError(exc.code, exc.message) from exc
-        except Exception as exc:
-            raise VideoError(ErrorCode.VID_GENERATE_FAILED, f"Mock 视频生成失败：{exc}") from exc
+        return self._render_placeholder(prompt, duration, size, out_path, "SEGMENT")

@@ -222,6 +222,27 @@ textarea { resize: vertical; min-height: 120px; line-height: 1.7; }
 .shot-badge.success { color: #b9f6ca; border-color: rgba(34, 197, 94, 0.45); }
 .shot-badge.failed { color: #ffc9c9; border-color: rgba(239, 68, 68, 0.45); }
 .shot-badge.running { color: #cfe0ff; border-color: rgba(79, 140, 255, 0.45); }
+
+/* ---- 人声一致性：声纹相似度徽章 / 角色音色分配 ---- */
+.voice-badge {
+  font-size: 11.5px; padding: 1px 8px; border-radius: 999px;
+  border: 1px solid var(--border); color: var(--text-dim); white-space: nowrap;
+}
+.voice-badge.ok { color: #b9f6ca; border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.10); }
+.voice-badge.warn { color: #ffe0a3; border-color: rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.10); }
+.voice-badge.bad { color: #ffc9c9; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.10); }
+
+.voice-assign { display: flex; flex-direction: column; gap: 6px; }
+.voice-assign-row {
+  display: grid; grid-template-columns: minmax(90px, 0.8fr) 1.4fr;
+  align-items: center; gap: 10px;
+}
+.voice-assign-name {
+  font-size: 13px; color: var(--text-dim); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.voice-assign-row select { width: 100%; }
+.review-shot-head .review-speaker { max-width: 150px; }
 .empty { color: var(--text-mute); font-size: 13px; padding: 14px; text-align: center; border: 1px dashed var(--border); border-radius: var(--radius-sm); }
 
 /* ----------------------------- 视频剪辑区 ----------------------------- */

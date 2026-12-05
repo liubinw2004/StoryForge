@@ -1,4 +1,4 @@
-"""枚举定义：LLM 模式、视频提供方、分辨率、任务/镜头状态。
+"""枚举定义：LLM 模式、视频提供方、配音提供方、分辨率、任务/镜头状态。
 
 所有枚举均继承 ``str, Enum``，可直接序列化为字符串，便于 API 传输与前端渲染。
 """
@@ -10,6 +10,7 @@ from enum import Enum
 __all__ = [
     "LLMMode",
     "VideoProvider",
+    "VoiceProvider",
     "Resolution",
     "TaskState",
     "ShotState",
@@ -44,6 +45,27 @@ class VideoProvider(str, Enum):
         return {
             "mock": "模拟模式（Mock，零成本）",
             "runninghub": "RunningHub（工作流 i2v）",
+        }[self.value]
+
+
+class VoiceProvider(str, Enum):
+    """配音提供方（适配器路由键）。
+
+    - ``MOCK``：P0 必装，FFmpeg 合成占位音轨，零成本；
+    - ``VOXCPM2``：本地 VoxCPM2（Apache-2.0，2B，48kHz，需 GPU）。
+
+    设计依据见 ``docs/人声一致性设计.md`` §1.2 实测数据。
+    """
+
+    MOCK = "mock"                # P0 必装：FFmpeg 占位音轨，零成本
+    VOXCPM2 = "voxcpm2"          # 本地 VoxCPM2 零样本音色克隆
+
+    @property
+    def label(self) -> str:
+        """返回中文显示名。"""
+        return {
+            "mock": "模拟配音（Mock，零成本）",
+            "voxcpm2": "VoxCPM2（本地克隆）",
         }[self.value]
 
 

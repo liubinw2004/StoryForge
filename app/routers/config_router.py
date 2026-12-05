@@ -72,6 +72,56 @@ def test_video(cfg: Config) -> dict:
     return ok(result)
 
 
+@router.post("/test-voice")
+def test_voice(cfg: Config) -> dict:
+    """测试配音服务连通性（Mock 恒成功；VoxCPM2 探 ``/health``）。
+
+    外层响应 ``ok`` 恒为 True（请求本身成功），连通结果见 ``data.ok``。
+    """
+    merged = get_config_store().merge_secrets(cfg)
+    try:
+        from app.services.voice_generator import VoiceGenerator
+
+        result = VoiceGenerator(merged).test_connection()
+    except Exception as exc:
+        result = {
+            "ok": False,
+            "provider": merged.voice_provider.value,
+            "message": err_msg(ErrorCode.VOICE_ADAPTER_MISSING, str(exc)),
+        }
+    return ok(result)
+
+
+@router.get("/voices")
+def list_voices() -> dict:
+    """列出配音服务已注册的音色（供角色音色下拉）。
+
+    Mock 模式或服务不可用时返回空列表，**不阻塞**前端（``available: false``）。
+    """
+    cfg = get_config_store().get_raw()
+    if cfg.voice_provider.value != "voxcpm2":
+        return ok({"available": False, "voices": [], "message": "当前为 Mock 配音，无需音色库"})
+    try:
+        from app.services.voice_generator import VoiceGenerator
+
+        voices = VoiceGenerator(cfg).list_voices()
+    except Exception as exc:  # noqa: BLE001 - 列表失败不应让前端报错
+        _log.warning("音色列表获取失败：%s", exc)
+        return ok({"available": False, "voices": [], "message": f"音色列表获取失败：{exc}"})
+
+    # 只回传前端需要的字段；服务端的绝对路径（可能含失效盘符）不外泄
+    items = [
+        {
+            "id": str(v.get("id") or ""),
+            "name": str(v.get("name") or ""),
+            "prompt_text": str(v.get("prompt_text") or ""),
+        }
+        for v in voices
+        if isinstance(v, dict) and v.get("id")
+    ]
+    return ok({"available": bool(items), "voices": items, "message": ""})
+
+
 @router.get("/ollama-models")
 def ollama_models() -> dict:
     """探测本地 Ollama 并列出模型（失败不阻塞，返回 ``detected: false``）。"""

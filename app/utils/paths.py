@@ -68,9 +68,6 @@ class Paths:
     """集中管理项目内的关键路径，并提供运行时目录的创建与安全拼接。"""
 
     ROOT: Path = PROJECT_ROOT
-    RESOURCES: Path = RESOURCE_ROOT
-    APP_DIR: Path = RESOURCE_ROOT / "app"
-    DOCS_DIR: Path = PROJECT_ROOT / "docs"
     STATIC_DIR: Path = RESOURCE_ROOT / "app" / "static"
 
     CONFIG_DIR: Path = PROJECT_ROOT / "config"

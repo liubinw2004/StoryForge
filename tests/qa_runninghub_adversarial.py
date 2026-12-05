@@ -511,8 +511,8 @@ def test_static_scan() -> None:
 
     # 10.3 StageName.ALL 恒 5
     from app.services.task_manager import StageName
-    check("10.3 StageName.ALL == 5", len(StageName.ALL) == 5
-          and tuple(StageName.ALL) == ("story", "script", "director", "concat", "critic"),
+    check("10.3 StageName.ALL == 6", len(StageName.ALL) == 6
+          and tuple(StageName.ALL) == ("story", "script", "voice", "director", "concat", "critic"),
           f"ALL={StageName.ALL}")
 
     # 10.4 无绝对路径泄漏（E:\ / E:/ 字面量只允许出现在 docstring 说明里）

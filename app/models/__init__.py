@@ -11,6 +11,7 @@ from app.models.enums import (
     ShotState,
     TaskState,
     VideoProvider,
+    VoiceProvider,
 )
 from app.models.schemas import (
     Character,
@@ -32,6 +33,7 @@ __all__ = [
     # 枚举
     "LLMMode",
     "VideoProvider",
+    "VoiceProvider",
     "Resolution",
     "TaskState",
     "ShotState",

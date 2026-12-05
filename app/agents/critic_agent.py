@@ -123,7 +123,11 @@ class CriticAgent(BaseAgent):
         )
 
     def _evaluate_video(self, script_json: str, shots: list[ShotResult]) -> VideoScore:
-        """调用 LLM 评估视频保真度（3 维度）。"""
+        """调用 LLM 评估视频保真度（3 维度）+ 声纹模型算音色一致性。
+
+        **音色一致性不让 LLM 打分**——LLM 听不到声音。它由 ``ShotResult.voice_sim``
+        （声纹模型实测）聚合而来，直接注入 :class:`VideoScore`。
+        """
         data = self.chat_json(
             [
                 {"role": "system", "content": critic_video_system_prompt()},
@@ -142,7 +146,19 @@ class CriticAgent(BaseAgent):
         visual_consistency = self._clamp(data.get("visual_consistency"))
         dialogue_match = self._clamp(data.get("dialogue_match"))
         style_fidelity = self._clamp(data.get("style_fidelity"))
-        total = round((visual_consistency + dialogue_match + style_fidelity) / 3.0, 1)
+
+        # ---- 增量：音色一致性（声纹模型实测，非 LLM）----
+        voice_consistency, voice_skipped = self._aggregate_voice(shots)
+        if not voice_skipped:
+            comments["voice_consistency"] = (
+                f"由声纹模型实测：{len([s for s in shots if s.voice_sim > 0])} 个镜头"
+                f"平均相似度 {voice_consistency / 10:.2f}"
+            )
+
+        dims = [visual_consistency, dialogue_match, style_fidelity]
+        if not voice_skipped:
+            dims.append(voice_consistency)
+        total = round(sum(dims) / len(dims), 1)
 
         overall = str(data.get("comment") or "").strip()
         if overall:
@@ -152,9 +168,41 @@ class CriticAgent(BaseAgent):
             visual_consistency=visual_consistency,
             dialogue_match=dialogue_match,
             style_fidelity=style_fidelity,
+            voice_consistency=voice_consistency,
+            voice_skipped=voice_skipped,
             total=total,
             comments=comments,
         )
+
+    @staticmethod
+    def _aggregate_voice(shots: list[ShotResult]) -> tuple[float, bool]:
+        """把各镜声纹相似度聚合为 1–10 分。
+
+        映射：相似度 0.65（接受阈值）→ 7.5 分，0.85 以上 → 10 分。
+        ``voice_sim <= 0`` 表示「无法判定」（音频过短/环境缺失/Mock 模式），
+        全部无法判定时标记 ``voice_skipped``，不计入总分。
+
+        Args:
+            shots: 镜头结果列表。
+
+        Returns:
+            ``(音色一致性评分, 是否跳过)``。
+        """
+        sims = [s.voice_sim for s in shots if s.voice_sim > 0]
+        if not sims:
+            return 0.0, True
+
+        mean_sim = sum(sims) / len(sims)
+        # 分段线性映射：0.55 → 5.0，0.65 → 7.5，0.85 → 10.0
+        if mean_sim >= 0.85:
+            score = 10.0
+        elif mean_sim >= 0.65:
+            score = 7.5 + (mean_sim - 0.65) / 0.20 * 2.5
+        elif mean_sim >= 0.55:
+            score = 5.0 + (mean_sim - 0.55) / 0.10 * 2.5
+        else:
+            score = max(1.0, mean_sim / 0.55 * 5.0)
+        return round(score, 1), False
 
     # ------------------------------------------------------------------ #
     @staticmethod

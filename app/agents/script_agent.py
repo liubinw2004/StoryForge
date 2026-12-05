@@ -10,16 +10,19 @@ from __future__ import annotations
 from typing import Any
 
 from app.agents.base_agent import BaseAgent
-from app.models.schemas import Character, Scene, ScriptDocument, Shot, StoryDocument
+from app.models.schemas import Scene, ScriptDocument, Shot, StoryDocument
 from app.services.llm_client import LLMError
 from app.services.prompt_templates import (
     script_system_prompt,
     script_user_prompt,
     script_user_prompt_from_story,
 )
+from app.utils.logger import get_logger
 from app.utils.responses import ErrorCode
 
 __all__ = ["ScriptAgent"]
+
+_log = get_logger("script_agent")
 
 
 class ScriptAgent(BaseAgent):
@@ -98,18 +101,7 @@ class ScriptAgent(BaseAgent):
         title = str(data.get("title") or "未命名短剧")
         effective_style = str(data.get("style") or style or "realistic")
 
-        raw_characters = data.get("characters") or []
-        characters: list[Character] = []
-        if isinstance(raw_characters, list):
-            for item in raw_characters:
-                if isinstance(item, dict):
-                    characters.append(
-                        Character(
-                            name=str(item.get("name", "")),
-                            desc=str(item.get("desc", "")),
-                            lock_card=str(item.get("lock_card", "") or ""),
-                        )
-                    )
+        characters = self.parse_characters(data.get("characters") or [], with_lock_card=True)
 
         # 场景列表（增量）：index 按数组顺序重排为连续 0..N-1
         raw_scenes = data.get("scenes") or []
@@ -127,6 +119,8 @@ class ScriptAgent(BaseAgent):
                     )
                 )
         max_scene_index = max(0, len(scenes) - 1)
+        # 增量：合法说话人集合（用于校验 shot.speaker）
+        known_names = {c.name for c in characters if c.name}
 
         scene = data.get("scene") or ""
         if isinstance(scene, (dict, list)):
@@ -154,10 +148,18 @@ class ScriptAgent(BaseAgent):
             duration = max(2, min(10, duration))
             prompt = str(item.get("prompt") or item.get("action") or "")
             scene_index = self._coerce_scene_index(item.get("scene_index"), max_scene_index)
+            # 增量：说话人必须是已知角色，否则按旁白处理（避免配音时找不到音色锚点）
+            speaker = str(item.get("speaker", "") or "").strip()
+            if speaker and speaker not in known_names:
+                _log.warning(
+                    "shot %s 的 speaker=%r 不在角色列表中，按旁白处理", shot_id, speaker
+                )
+                speaker = ""
             shots.append(
                 Shot(
                     shot_id=shot_id,
                     dialogue=str(item.get("dialogue", "")),
+                    speaker=speaker,
                     action=str(item.get("action", "")),
                     camera=str(item.get("camera", "")),
                     duration=duration,

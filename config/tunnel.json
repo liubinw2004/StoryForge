@@ -1,0 +1,11 @@
+{
+  "_comment": "一键启动（start_all.bat）使用的 SSH 隧道参数；改这里即可切换服务器，无需改代码。",
+  "ssh_host": "hpc.vmip.com.cn",
+  "ssh_port": 29902,
+  "ssh_user": "ubuntu",
+  "local_port": 8080,
+  "remote_host": "127.0.0.1",
+  "remote_port": 8080,
+  "remote_llm_script": "/workspace/llamacpp/start_llm.sh",
+  "ready_timeout": 420
+}

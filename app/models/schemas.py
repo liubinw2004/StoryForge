@@ -16,6 +16,7 @@ from app.models.enums import (
     ShotState,
     TaskState,
     VideoProvider,
+    VoiceProvider,
 )
 
 __all__ = [
@@ -87,6 +88,21 @@ class Config(BaseModel):
     # ---- 人物/场景一致性增量（提示词锁定卡，保留）----
     consistency_lock: bool = True     # 提示词锁定卡（角色/场景外观锁定）
 
+    # ---- 人声一致性增量（全部带默认值 → 旧 JSON 兼容）----
+    voice_provider: VoiceProvider = VoiceProvider.MOCK
+    voice_base_url: str = "http://127.0.0.1:8100"   # VoxCPM2 服务（避开 Web 的 8000）
+    voice_consistency_lock: bool = True             # 音色锚定 + 声纹校验
+    voice_best_of_n: int = Field(default=4, ge=1, le=8)   # 候选数（实测 8 选 1 提升 0.10）
+    voice_sim_accept: float = Field(default=0.65, ge=0.0, le=1.0)   # 接受阈值
+    voice_sim_reject: float = Field(default=0.55, ge=0.0, le=1.0)   # 拒绝阈值
+    # 实测最稳组合（极差 0.024），非 VoxCPM2 默认的 2.0/10
+    voice_cfg_value: float = Field(default=1.0, ge=0.0, le=10.0)
+    voice_inference_timesteps: int = Field(default=10, ge=1, le=100)
+    narrator_voice_id: str = ""                     # 旁白音色（空则复用首个角色）
+    # 兜底音色：LLM 生成的角色不会带 voice_id，未单独分配音色的角色统一用它。
+    # 留空则退到「首个角色音色」，仍为空时 VoxCPM2 会报 VOICE_REF_MISSING。
+    default_voice_id: str = ""
+
     # ---- RunningHub 工作流 i2v 增量（全部带默认值 → 旧 JSON 兼容）----
     # API Key 复用既有 video_api_key（已在 _SECRET_FIELDS 遮罩），不新增 rh_api_key。
     rh_workflow_id: str = "2084067455902765057"   # 提交端点 /openapi/v2/run/workflow/{id}
@@ -121,6 +137,12 @@ class Character(BaseModel):
     desc: str = ""
     lock_card: str = ""   # 英文外观锁定卡（发型/脸型/年龄/服饰/体型等不随时间变化的特征）
 
+    # ---- 人声一致性增量 ----
+    voice_card: str = ""      # 音色描述（性别/年龄/音调/语速），无参考音频时供 Voice Design
+    voice_id: str = ""        # 绑定的音色 ID（voice_cache 目录名，如 "4566215b"）
+    voice_ref_wav: str = ""   # 参考音频路径（音色锚点，跨镜头/跨任务不变）
+    voice_ref_text: str = ""  # 参考音频精确转写（Ultimate Cloning 必需）
+
 
 class Scene(BaseModel):
     """场景定义（增量：人物/场景一致性——同场景镜头共享一张场景锁定卡）。
@@ -144,6 +166,7 @@ class Shot(BaseModel):
 
     shot_id: str = ""            # 如 "shot_001"
     dialogue: str = ""           # 对白
+    speaker: str = ""            # 增量：说这句台词的角色名（空=旁白）
     action: str = ""             # 动作/画面
     camera: str = ""             # 运镜（如"中景，缓慢推进"）
     duration: int = 4            # 秒
@@ -223,10 +246,15 @@ class ShotResult(BaseModel):
     state: ShotState = ShotState.WAITING
     video_path: str | None = None                      # 相对任务目录，如 "shots/shot_001.mp4"
     frame_path: str | None = None                      # 相对任务目录，如 "frames/frame_001.jpg"
-    first_frame_path: str | None = None                # 增量：逐镜首帧（任务相对正斜杠路径）
     error: str | None = None
-    cost_seconds: float = 0.0
     duration: float = 0.0                              # 片段真实时长（秒，probe 失败为 0.0）
+
+    # ---- 人声一致性增量 ----
+    audio_path: str | None = None                      # 配音文件（任务相对正斜杠路径）
+    audio_duration: float = 0.0                        # 配音真实时长（秒）
+    voice_sim: float = 0.0                             # 与参考音频的声纹相似度（-1=无法判定）
+    voice_candidates: int = 0                          # 实际生成候选数
+    voice_speaker: str = ""                            # 实际使用的说话人
 
 
 class TaskStatus(BaseModel):
@@ -262,13 +290,15 @@ class ScriptScore(BaseModel):
 
 
 class VideoScore(BaseModel):
-    """视频保真度评分（3 维度）。"""
+    """视频保真度评分（4 维度：增量新增音色一致性）。"""
 
     model_config = _BASE_CONFIG
 
     visual_consistency: float = 0.0     # 画面一致性
     dialogue_match: float = 0.0         # 对白匹配
     style_fidelity: float = 0.0         # 风格符合度
+    voice_consistency: float = 0.0      # 增量：音色一致性（由声纹模型打分，非 LLM）
+    voice_skipped: bool = False         # 增量：配音跳过（Mock/无配音/音频过短）
     total: float = 0.0
     comments: dict[str, str] = Field(default_factory=dict)
 

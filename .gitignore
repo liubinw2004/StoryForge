@@ -11,6 +11,9 @@ build/
 dist/
 *.spec.bak
 
+# ---- 本地内嵌二进制（ffmpeg/ffprobe 约 250MB，由 scripts/build_exe.py 从 PATH 复制）----
+bin/
+
 # ---- 运行时产物 ----
 logs/
 outputs/

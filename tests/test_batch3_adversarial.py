@@ -193,11 +193,11 @@ class TestReviewFalseByteCompat(_Base):
         self.assertIn("请上传初始图开始逐段生成", joined)
 
     def test_review_false_status_has_full_stage_set(self) -> None:
-        """review=false 的 /status 阶段集合仍为固定 5 个且 story 最前（StageName.ALL 不变）。"""
+        """review=false 的 /status 阶段集合为固定 6 个且 story 最前（StageName.ALL）。"""
         self._run(PipelineRunRequest(dialogue="对话"))
         status = self.mgr.get(self.tid)
         self.assertEqual(list(status.stages.keys()),
-                         ["story", "script", "director", "concat", "critic"])
+                         ["story", "script", "voice", "director", "concat", "critic"])
 
 
 # --------------------------------------------------------------------------- #
@@ -220,14 +220,19 @@ class TestAwaitingReviewSemantics(_Base):
             self.assertEqual(self.mgr.get(self.tid).finished_at, 0.0)
 
     def test_review_true_long_term_no_auto_advance(self) -> None:
-        """挂起后连续观察 ~0.4s：状态恒为 awaiting_review，director 仍 pending，无 shots。"""
+        """挂起后连续观察 ~0.4s：状态恒为 awaiting_review，director 仍 pending，无镜头视频。"""
         self._run(PipelineRunRequest(dialogue="对话", review=True))
         for _ in range(20):
             status = self.mgr.get(self.tid)
             self.assertEqual(status.state, TaskState.AWAITING_REVIEW)
             self.assertFalse(status.state.is_terminal)
             self.assertEqual(status.stages["director"].state, TaskState.PENDING)
-            self.assertEqual(status.shots, [])
+            # 增量：voice 阶段在确认门前执行，配音结果已存在；
+            # 断言的实质是「不得自动推进到生成视频」。
+            self.assertTrue(
+                all(s.video_path is None for s in status.shots),
+                "挂起时不应生成镜头视频",
+            )
             self.assertEqual(status.finished_at, 0.0)
             time.sleep(0.02)
 

@@ -43,6 +43,11 @@ llama.cpp llama-server  →  qwen3-30b-a3b.gguf (18 GB MoE)
 
 ## 第 1 步 · 打开 GPU 服务器上的 LLM 服务
 
+> **懒人方案（推荐）**：第 1–3 步已合并为 **双击 `start_all.bat`** —— 它会自动
+> 启动远程 `llama-server`、建隧道、等模型加载完成、再拉起 StoryForge，
+> 全程中文提示；停止用 `stop_all.bat`。下文的手动命令保留给排障时逐段确认。
+> 参数（服务器地址/端口/启动脚本路径）在 `config/tunnel.json`。
+
 先确认服务在不在（在你自己的电脑上执行）：
 
 ```bash

@@ -5,6 +5,7 @@ from __future__ import annotations
 from abc import ABC
 from typing import Any
 
+from app.models.schemas import Character
 from app.services.json_parser import parse_json_lenient
 from app.services.llm_client import LLMClient, LLMError
 from app.services.prompt_templates import json_retry_prompt
@@ -81,3 +82,32 @@ class BaseAgent(ABC):
             ErrorCode.LLM_BAD_JSON,
             f"模型连续 {retries + 1} 次未返回合法 JSON（{last_error}）。可尝试更换模型或稍后重试",
         )
+
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def parse_characters(raw: Any, *, with_lock_card: bool = False) -> list["Character"]:
+        """把模型返回的 ``characters`` 原始数组解析为 :class:`Character` 列表。
+
+        容忍小模型漏字段：非 dict 元素直接跳过，缺字段补空串。
+
+        Args:
+            raw: 模型返回的原始值（可能不是 list）。
+            with_lock_card: 是否同时解析外观锁定卡 ``lock_card``。
+
+        Returns:
+            角色列表（输入非 list 时返回空列表）。
+        """
+        characters: list[Character] = []
+        if not isinstance(raw, list):
+            return characters
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            kwargs: dict[str, str] = {
+                "name": str(item.get("name", "")),
+                "desc": str(item.get("desc", "")),
+            }
+            if with_lock_card:
+                kwargs["lock_card"] = str(item.get("lock_card", "") or "")
+            characters.append(Character(**kwargs))
+        return characters

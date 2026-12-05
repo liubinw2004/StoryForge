@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT))
 from app.utils.ffmpeg_utils import probe_duration  # noqa: E402
 
 PORT = 8132
-STAGE_KEYS = ("story", "script", "director", "concat", "critic")
+STAGE_KEYS = ("story", "script", "voice", "director", "concat", "critic")
 
 
 def _clean_env() -> dict:

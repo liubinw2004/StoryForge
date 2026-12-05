@@ -151,9 +151,76 @@
         </p>
       </div>
 
+      <div class="field-group">
+        <div class="group-label">配音生成（人声一致性）</div>
+        <div class="radio-row">
+          <label class="radio"><input type="radio" name="voice_provider" value="mock" checked /> 模拟配音（Mock，零成本）</label>
+          <label class="radio"><input type="radio" name="voice_provider" value="voxcpm2" /> VoxCPM2 本地音色克隆 · 需 GPU</label>
+        </div>
+
+        <div id="voiceConfigFields">
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">配音服务地址</span>
+              <input id="voiceBaseUrl" type="text" placeholder="http://127.0.0.1:8100" />
+            </label>
+            <label class="field">
+              <span class="field-label">默认音色（未单独分配的角色用它）</span>
+              <span class="inline-input">
+                <select id="defaultVoiceId"></select>
+                <button id="refreshVoicesBtn" class="btn btn-mini" type="button" title="重新读取配音服务的音色库">刷新</button>
+              </span>
+            </label>
+          </div>
+
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">旁白音色（留空则复用默认音色）</span>
+              <select id="narratorVoiceId"></select>
+            </label>
+            <div class="field">
+              <span class="field-label">一致性选项</span>
+              <label class="check"><input id="voiceConsistencyLock" type="checkbox" checked /> 音色锚定 + 声纹校验（不达标自动重生成）</label>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">每句候选数 Best-of-N（1–8）</span>
+              <input id="voiceBestOfN" type="number" min="1" max="8" step="1" value="4" />
+            </label>
+            <label class="field">
+              <span class="field-label">推理步数 inference_timesteps</span>
+              <input id="voiceInferenceTimesteps" type="number" min="1" max="100" step="1" value="10" />
+            </label>
+            <label class="field">
+              <span class="field-label">声纹接受阈值（≥ 采纳）</span>
+              <input id="voiceSimAccept" type="number" min="0" max="1" step="0.01" value="0.65" />
+            </label>
+            <label class="field">
+              <span class="field-label">声纹拒绝阈值（≤ 重生成）</span>
+              <input id="voiceSimReject" type="number" min="0" max="1" step="0.01" value="0.55" />
+            </label>
+            <label class="field">
+              <span class="field-label">引导强度 cfg_value</span>
+              <input id="voiceCfgValue" type="number" min="0" max="10" step="0.1" value="1.0" />
+            </label>
+          </div>
+        </div>
+
+        <p class="hint" id="voiceHint">
+          <b>音色锚定</b>：每个角色绑定一段参考音频，跨镜头、跨任务都用同一段，声音不漂移。
+          <b>Best-of-N</b>：同一句台词生成 N 次，用声纹模型挑最像参考音频的那条（实测 8 选 1 可再提升约 0.10）。
+          <b>声纹校验</b>：低于拒绝阈值自动重生成；阈值中间的灰区重生成一次再判。
+          实测最稳参数为 <code>cfg_value=1.0</code> / <code>inference_timesteps=10</code>，并非 VoxCPM2 默认的 2.0 / 10。
+          VoxCPM2 需先启动服务：<code>E:\VoxCPM2\voxcpm2_env\python.exe E:\VoxCPM2\voxcpm-fluent-gui\inference_server.py</code>
+        </p>
+      </div>
+
       <div class="actions-row">
         <button id="testLlmBtn" class="btn" type="button">测试 LLM 连接</button>
         <button id="testVideoBtn" class="btn" type="button">测试视频接口</button>
+        <button id="testVoiceBtn" class="btn" type="button">测试配音接口</button>
         <button id="saveConfigBtn" class="btn btn-primary" type="button">保存配置</button>
         <span id="configStatus" class="status light-idle">未测试</span>
       </div>
@@ -227,6 +294,11 @@
           <div class="dots" data-dots></div>
           <div class="stage-detail" data-detail>等待中</div>
         </div>
+        <div class="stage" data-stage="voice">
+          <div class="stage-name">配音<small>音色锚定 + 声纹校验</small></div>
+          <div class="dots" data-dots></div>
+          <div class="stage-detail" data-detail>等待中</div>
+        </div>
         <div class="stage" data-stage="director">
           <div class="stage-name">DirectorAgent<small>分镜视频</small></div>
           <div class="dots" data-dots></div>
@@ -294,6 +366,11 @@
             <span class="field-label">完整故事情节 synopsis（核心）</span>
             <textarea id="reviewSynopsis" rows="9" placeholder="在这里修改完整故事……"></textarea>
           </label>
+          <div class="field">
+            <span class="field-label">角色音色分配（同一角色跨镜头用同一音色）</span>
+            <div id="reviewVoiceAssign" class="voice-assign"></div>
+            <p class="hint" id="reviewVoiceHint"></p>
+          </div>
           <div class="grid-2">
             <div class="field">
               <span class="field-label">角色（只读）</span>
