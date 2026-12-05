@@ -4,7 +4,7 @@
 的约定一致：**bat 里只放 ASCII 命令，全部中文 UX 与编排逻辑放在本文件**，
 避免 cmd 的 GBK 代码页把中文按错误编码解析、破坏 bat 的分词。
 
-职责（四步，全部幂等，可重复双击）：
+职责（五步，全部幂等，可重复双击）：
 
 1. **远端 LLM**：通过 SSH 探测 GPU 主机上 ``llama-server`` 是否在跑；不在跑则
    异步下发 ``start_llm.sh``。服务器重启后 llama.cpp 不会自启，这一步就是补上它；
@@ -12,9 +12,13 @@
    **失效的旧隧道**占用（进程还在、转发已断，即"假连接"），自动清掉并重建；
 3. **等待就绪**：轮询本地 ``/v1/models``，直到返回 200 且模型列表非空
    （18G 模型冷加载约 2–4 分钟，期间服务返回 503 Loading model）；
-4. **启动服务**：交给 ``app.main.run()``，与 ``start.bat`` 完全同一条启动路径。
+4. **配音服务**：拉起本机 VoxCPM2 推理服务（端口 8100）并等模型加载完。
+   仅在 ``voice_provider=voxcpm2`` 时执行；已在跑则直接复用。
+   **失败不阻断出片**，仅降级为无声成片；
+5. **启动服务**：交给 ``app.main.run()``，与 ``start.bat`` 完全同一条启动路径。
 
-隧道参数默认取当前生产环境，可在 ``config/tunnel.json`` 覆盖。
+隧道参数默认取当前生产环境，可在 ``config/tunnel.json`` 覆盖；
+配音服务的 Python 环境、脚本路径、端口与等待上限同样在该文件配置。
 """
 
 from __future__ import annotations
@@ -51,6 +55,14 @@ DEFAULT_TUNNEL: dict = {
     "remote_llm_script": "/workspace/llamacpp/start_llm.sh",
     # 冷启动等待上限（秒）。18G GGUF 在 TITAN Xp 上实测约 2–4 分钟。
     "ready_timeout": 420,
+    # 配音服务（VoxCPM2）。voice_enabled=false 或 voice_provider 非 voxcpm2 时跳过。
+    "voice_enabled": True,
+    "voice_python": r"E:\VoxCPM2\voxcpm2_env\python.exe",
+    "voice_server_script": r"E:\VoxCPM2\voxcpm-fluent-gui\inference_server.py",
+    "voice_workdir": r"E:\VoxCPM2\voxcpm-fluent-gui",
+    "voice_port": 8100,
+    # 模型冷加载实测约 30–90 秒。
+    "voice_ready_timeout": 240,
 }
 
 _CREATE_NO_WINDOW = 0x08000000
@@ -187,6 +199,196 @@ def _kill_pid(pid: int) -> bool:
     """强制结束进程。"""
     proc = _run(["taskkill", "/PID", str(pid), "/F", "/T"], timeout=20)
     return proc.returncode == 0
+
+
+# --------------------------------------------------------------------------- #
+# 配音服务（VoxCPM2）
+# --------------------------------------------------------------------------- #
+def _voice_provider() -> str:
+    """从 ``config/config.json`` 读取配音提供方（读不到返回空串）。"""
+    cfg = _read_json(_PROJECT_ROOT / "config" / "config.json")
+    return str(cfg.get("voice_provider") or "").strip().lower()
+
+
+def _voice_health(port: int, timeout: float = 3.0) -> dict | None:
+    """请求 VoxCPM2 的 ``/health``。
+
+    Args:
+        port: 服务端口。
+        timeout: 单次请求超时。
+
+    Returns:
+        **服务已应答** → 解析后的 JSON（模型未加载完时 ``model_loaded`` 为假）；
+        **服务未应答**（连接被拒/超时）→ ``None``。
+    """
+    url = f"http://127.0.0.1:{port}/health"
+    # 显式禁用代理：本机回环流量绝不应经过系统 HTTP 代理
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            raw = resp.read()
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _start_voice_service(cfg: dict) -> tuple[bool, str]:
+    """以独立进程拉起 VoxCPM2 推理服务。
+
+    Args:
+        cfg: 合并后的配置。
+
+    Returns:
+        ``(是否已下发, 说明文本)``。
+    """
+    python_exe = str(cfg.get("voice_python") or "")
+    script = str(cfg.get("voice_server_script") or "")
+    workdir = str(cfg.get("voice_workdir") or "")
+
+    if not python_exe or not Path(python_exe).is_file():
+        return False, f"找不到 Python 环境：{python_exe or '(未配置)'}"
+    if not script or not Path(script).is_file():
+        return False, f"找不到服务脚本：{script or '(未配置)'}"
+    if workdir and not Path(workdir).is_dir():
+        return False, f"工作目录不存在：{workdir}"
+
+    if os.name == "nt":
+        # Windows 上用 WMI（Win32_Process.Create）拉起：子进程直接挂在 WmiPrvSE 下，
+        # 不继承本进程的生命周期——双击 bat 后关掉窗口，服务照常存活。
+        # （单纯 DETACHED_PROCESS 在被父进程回收时仍会被带走。）
+        return _start_via_wmi(python_exe, script, workdir)
+
+    kwargs: dict = {
+        "cwd": workdir or None,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "start_new_session": True,
+    }
+    try:
+        subprocess.Popen([python_exe, script], **kwargs)
+    except OSError as exc:
+        return False, f"启动失败：{exc}"
+    return True, "已下发启动命令"
+
+
+def _start_via_wmi(python_exe: str, script: str, workdir: str) -> tuple[bool, str]:
+    """通过 WMI 创建进程（Windows 专用，保证与调用方进程树彻底解耦）。
+
+    Args:
+        python_exe: Python 解释器路径。
+        script: 服务脚本路径。
+        workdir: 工作目录。
+
+    Returns:
+        ``(是否已下发, 说明文本)``。
+    """
+    command = f'"{python_exe}" "{script}"'
+    arguments = f"@{{CommandLine='{command}'"
+    if workdir:
+        arguments += f"; CurrentDirectory='{workdir}'"
+    arguments += "}"
+
+    # 命令行内含双引号，经 powershell -Command 传递会被二次解析破坏，
+    # 故落地为临时 .ps1（纯 ASCII）再执行，规避转义地狱。
+    ps_body = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "$p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+        f"-Arguments {arguments}\n"
+        "if ($p.ReturnValue -ne 0) { "
+        "throw \"Win32_Process.Create failed: $($p.ReturnValue)\" }\n"
+        "Write-Output \"PID=$($p.ProcessId)\"\n"
+    )
+    tmp_ps1 = _PROJECT_ROOT / "logs" / "_start_voice.ps1"
+    try:
+        tmp_ps1.parent.mkdir(parents=True, exist_ok=True)
+        tmp_ps1.write_text(ps_body, encoding="ascii")
+    except OSError as exc:
+        return False, f"无法写入临时启动脚本：{exc}"
+
+    try:
+        proc = _run(
+            [
+                "powershell", "-NoProfile", "-NonInteractive",
+                "-ExecutionPolicy", "Bypass", "-File", str(tmp_ps1),
+            ],
+            timeout=60,
+        )
+    finally:
+        try:
+            tmp_ps1.unlink()
+        except OSError:
+            pass
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return False, f"WMI 启动失败：{detail[-1] if detail else '未知错误'}"
+    return True, "已下发启动命令"
+
+
+def _ensure_voice_service(cfg: dict, total: int) -> bool:
+    """确保 VoxCPM2 可用（幂等）。
+
+    Args:
+        cfg: 合并后的配置。
+        total: 总步骤数（用于打印步骤号）。
+
+    Returns:
+        ``True`` 表示配音服务就绪或**按预期跳过**（都不阻断出片）；
+        ``False`` 表示服务拉不起来（调用方降级为无声成片）。
+    """
+    if not cfg.get("voice_enabled"):
+        _detail("已按配置跳过配音服务（voice_enabled=false）")
+        return True
+
+    provider = _voice_provider()
+    if provider != "voxcpm2":
+        _detail(f"当前配音提供方为 {provider or '未配置'}，无需拉起 VoxCPM2")
+        return True
+
+    port = int(cfg.get("voice_port") or 8100)
+
+    # 已在跑（且模型加载完成）→ 直接复用，绝不重复启动
+    health = _voice_health(port)
+    if health is not None and health.get("model_loaded"):
+        _detail(f"VoxCPM2 已在运行（端口 {port}），直接复用")
+        return True
+    if health is not None:
+        _detail(f"VoxCPM2 进程在，但模型仍在加载，继续等待 ...")
+
+    # 端口被占但不是我们的服务 → 不动手，交给用户判断
+    pid = _port_pid(port)
+    if pid is not None and health is None:
+        image = _pid_image(pid)
+        if "python" not in image:
+            _detail(f"[提示] 端口 {port} 被 {image or '未知进程'}（PID {pid}）占用，"
+                    "非 VoxCPM2，跳过拉起")
+            return False
+
+    if health is None:
+        _detail("VoxCPM2 未运行，正在拉起 ...")
+        ok, message = _start_voice_service(cfg)
+        if not ok:
+            _detail(f"[提示] {message}")
+            return False
+        _detail(message + "（模型冷加载约 30–90 秒）")
+
+    # 等待就绪
+    timeout = int(cfg.get("voice_ready_timeout") or 240)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        health = _voice_health(port, timeout=5.0)
+        if health is not None and health.get("model_loaded"):
+            _detail("VoxCPM2 已就绪")
+            return True
+        time.sleep(3)
+
+    _detail(f"[提示] 等待 {timeout} 秒后 VoxCPM2 仍未就绪")
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -495,13 +697,13 @@ def main() -> int:
 
     print(_rule())
     print("   StoryForge 一键启动")
-    print("   远程 LLM → SSH 隧道 → 本地服务")
+    print("   远程 LLM → SSH 隧道 → 配音服务 → 本地服务")
     print(_rule())
     print()
 
     mode, local_port, base_url = _llm_endpoint()
     tunnel_cfg = _load_tunnel_config()
-    total = 4
+    total = 5
 
     needs_tunnel = mode == "openai" and _base_url_is_local(base_url)
     if needs_tunnel and tunnel_cfg["local_port"] != local_port:
@@ -509,6 +711,11 @@ def main() -> int:
 
     if not needs_tunnel:
         print(f"[提示] 当前 LLM 模式为 {mode}（{base_url}），无需远程隧道，直接启动服务。")
+        print()
+        # 配音服务与 LLM 无关，这里也要拉起
+        _step(1, total, "检查配音服务（VoxCPM2）")
+        if not _ensure_voice_service(tunnel_cfg, total):
+            _detail("配音服务不可用，成片将无声（不影响出片）")
         print()
         if check_only:
             print("自检通过（--check 模式，未启动 Web 服务）。")
@@ -565,8 +772,14 @@ def main() -> int:
         _pause()
         return 1
 
-    # ---------------- 第 4 步：服务 ----------------
-    _step(4, total, "启动 StoryForge 服务")
+    # ---------------- 第 4 步：配音服务 ----------------
+    # 与 LLM 链路无关：失败只降级为无声成片，绝不阻断出片，故不 return。
+    _step(4, total, "检查配音服务（VoxCPM2）")
+    if not _ensure_voice_service(tunnel_cfg, total):
+        _detail("配音服务不可用，成片将无声（不影响出片）")
+
+    # ---------------- 第 5 步：服务 ----------------
+    _step(5, total, "启动 StoryForge 服务")
     if check_only:
         _detail("自检通过（--check 模式，未启动 Web 服务）")
         print()

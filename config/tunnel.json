@@ -7,5 +7,13 @@
   "remote_host": "127.0.0.1",
   "remote_port": 8080,
   "remote_llm_script": "/workspace/llamacpp/start_llm.sh",
-  "ready_timeout": 420
+  "ready_timeout": 420,
+
+  "_comment_voice": "配音服务（VoxCPM2）本地拉起参数；enabled=false 或 voice_provider 非 voxcpm2 时跳过。",
+  "voice_enabled": true,
+  "voice_python": "E:\\VoxCPM2\\voxcpm2_env\\python.exe",
+  "voice_server_script": "E:\\VoxCPM2\\voxcpm-fluent-gui\\inference_server.py",
+  "voice_workdir": "E:\\VoxCPM2\\voxcpm-fluent-gui",
+  "voice_port": 8100,
+  "voice_ready_timeout": 240
 }

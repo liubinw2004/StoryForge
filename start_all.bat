@@ -1,14 +1,18 @@
 @echo off
 REM ===================================================================
 REM  StoryForge - one-click launcher.
-REM  Chain: remote llama.cpp  ->  SSH tunnel  ->  local web app.
+REM  Chain: remote llama.cpp -> SSH tunnel -> VoxCPM2 voice -> local web app.
 REM
 REM  ASCII only, on purpose: Chinese UX text lives in scripts\boot_all.py
 REM  (UTF-8) so the console codepage (GBK/936) can never corrupt this file.
 REM  Same convention as start.bat -> scripts\launcher.py.
 REM
+REM  The voice step only runs when config.json has voice_provider=voxcpm2;
+REM  it never blocks the pipeline (voice failure degrades to a silent video).
+REM  Paths and port are configured in config\tunnel.json.
+REM
 REM  Safe to double-click repeatedly: every step is idempotent.
-REM  Use stop_all.bat to shut the tunnel and the web app down again.
+REM  Use stop_all.bat to shut the tunnel, the voice service and the web app down.
 REM ===================================================================
 setlocal
 cd /d "%~dp0"

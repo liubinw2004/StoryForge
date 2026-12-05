@@ -1,10 +1,11 @@
-"""StoryForge 一键停止器：关闭 SSH 隧道与本地 Web 服务。
+"""StoryForge 一键停止器：关闭 SSH 隧道、配音服务与本地 Web 服务。
 
 由纯 ASCII 的 ``stop_all.bat`` 调用（约定同 ``start_all.bat``）。
 
 只结束**归属于本项目**的进程，判定依据双重校验（端口 + 进程身份）：
 
 - 隧道：监听 LLM 本地端口的进程，且映像名以 ``ssh`` 开头；
+- 配音服务：监听 VoxCPM2 端口的进程，且命令行包含 ``inference_server.py``；
 - Web 服务：监听 8000–8029 的进程，且映像名为 ``python*``、命令行包含
   ``storyforge`` / ``launcher.py`` / ``boot_all.py`` / ``uvicorn``。
 
@@ -26,6 +27,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 _WEB_PORTS = range(8000, 8030)  # 与 app.main 的端口探测范围一致
 _OWN_MARKERS = ("storyforge", "launcher.py", "boot_all.py", "uvicorn")
+_VOICE_MARKERS = ("inference_server.py",)
+_DEFAULT_VOICE_PORT = 8100
 
 _CREATE_NO_WINDOW = 0x08000000
 
@@ -131,6 +134,17 @@ def _llm_local_port() -> int:
     return int(match.group(1)) if (match and match.group(1)) else 8080
 
 
+def _voice_port() -> int:
+    """从配置推断配音服务端口（VoxCPM2）。"""
+    tunnel = _read_json(_PROJECT_ROOT / "config" / "tunnel.json")
+    if tunnel.get("voice_port"):
+        return int(tunnel["voice_port"])
+    cfg = _read_json(_PROJECT_ROOT / "config" / "config.json")
+    base_url = str(cfg.get("voice_base_url") or "")
+    match = re.match(r"^https?://(?:127\.0\.0\.1|localhost)(?::(\d+))?", base_url)
+    return int(match.group(1)) if (match and match.group(1)) else _DEFAULT_VOICE_PORT
+
+
 def main() -> int:
     """停止隧道与 Web 服务。
 
@@ -156,6 +170,18 @@ def main() -> int:
         targets.append(("SSH 隧道", pid, f"127.0.0.1:{tunnel_port}"))
     else:
         print(f"[隧道] 端口 {tunnel_port} 被 {_pid_image(pid)}（PID {pid}）占用，非本项目，跳过")
+
+    # --- 配音服务（VoxCPM2） ---
+    voice_port = _voice_port()
+    pid = _listening_pids([voice_port]).get(voice_port)
+    if pid is None:
+        print(f"[配音] 端口 {voice_port} 无监听进程，已停止")
+    else:
+        cmdline = _pid_cmdline(pid).lower()
+        if any(marker in cmdline for marker in _VOICE_MARKERS):
+            targets.append(("配音服务", pid, f"127.0.0.1:{voice_port}"))
+        else:
+            print(f"[配音] 端口 {voice_port} 被 PID {pid} 占用，非 VoxCPM2，跳过")
 
     # --- Web 服务 ---
     listening = _listening_pids(_WEB_PORTS)
