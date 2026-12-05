@@ -302,6 +302,66 @@ class TestVoiceStage(unittest.TestCase):
         self.assertEqual(status.stages["voice"].state, TaskState.SUCCESS)
         self.assertEqual(status.shots, [])
 
+    def test_no_voice_source_skips_fast_without_generating(self) -> None:
+        """角色与配置都没有音色时，快速失败并给出指引，且不发起任何合成请求。"""
+        script = self._script(
+            [Shot(shot_id="shot_001", dialogue="台词", speaker="林夏", duration=4, prompt="p")],
+            characters=[Character(name="林夏")],  # 无 voice_id / ref_wav / voice_card
+        )
+        self.mgr._records[self.tid].script = script
+        with mock.patch.object(
+            VoiceGenerator, "generate", side_effect=AssertionError("不应发起合成")
+        ):
+            self.assertTrue(
+                self.mgr._run_voice_stage(self.tid),
+                "缺音色时必须继续流水线（降级无声）",
+            )
+        status = self.mgr.get(self.tid)
+        self.assertEqual(status.stages["voice"].state, TaskState.FAILED)
+        self.assertIn("未配置", status.stages["voice"].detail)
+        self.assertIsNone(status.shots[0].audio_path if status.shots else None)
+
+    def test_default_voice_id_alone_is_enough(self) -> None:
+        """角色无音色但配置了默认音色时，预检应放行。"""
+        cfg = Config(default_voice_id="4566215b")
+        tid = self.mgr.create_task(self.tmp, cfg)
+        self.mgr.set_request(tid, PipelineRunRequest(dialogue="t"), cfg)
+        script = self._script(
+            [Shot(shot_id="shot_001", dialogue="台词", speaker="林夏", duration=4, prompt="p")],
+            characters=[Character(name="林夏")],
+        )
+        self.mgr._records[tid].script = script
+        self.assertTrue(self.mgr._run_voice_stage(tid))
+        self.assertEqual(self.mgr.get(tid).stages["voice"].state, TaskState.SUCCESS)
+
+    def test_narrator_voice_id_alone_is_enough(self) -> None:
+        """仅配置旁白音色也算有来源（speaker 未命中角色时走旁白兜底）。"""
+        cfg = Config(narrator_voice_id="4566215b")
+        tid = self.mgr.create_task(self.tmp, cfg)
+        self.mgr.set_request(tid, PipelineRunRequest(dialogue="t"), cfg)
+        script = self._script(
+            [Shot(shot_id="shot_001", dialogue="台词", speaker="", duration=4, prompt="p")],
+            characters=[Character(name="林夏")],
+        )
+        self.mgr._records[tid].script = script
+        self.assertTrue(self.mgr._run_voice_stage(tid))
+        self.assertEqual(self.mgr.get(tid).stages["voice"].state, TaskState.SUCCESS)
+
+    def test_has_any_voice_source_matches_fallback_chain(self) -> None:
+        """预检判定与兜底链一致：三者皆空才判为无来源。"""
+        bare = ScriptDocument(title="t", characters=[Character(name="林夏")], shots=[])
+        self.assertFalse(self.mgr._has_any_voice_source(bare, Config()))
+        self.assertTrue(
+            self.mgr._has_any_voice_source(bare, Config(default_voice_id="x"))
+        )
+        self.assertTrue(
+            self.mgr._has_any_voice_source(bare, Config(narrator_voice_id="x"))
+        )
+        with_char = ScriptDocument(
+            title="t", characters=[Character(name="林夏", voice_id="x")], shots=[]
+        )
+        self.assertTrue(self.mgr._has_any_voice_source(with_char, Config()))
+
     def test_voice_failure_does_not_abort_pipeline(self) -> None:
         """配音全部失败时降级为无声，不终止流水线。"""
         script = self._script([

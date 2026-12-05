@@ -234,7 +234,8 @@ class TestReviewFlagRouting(_Case):
         )
         self.assertEqual(status.stages["story"].state, TaskState.SUCCESS)
         self.assertEqual(status.stages["script"].state, TaskState.SUCCESS)
-        self.assertEqual(status.stages["voice"].state, TaskState.SUCCESS)
+        # 本用例脚本未配任何音色，预检会快速失败并降级无声；关键是不得因此终止任务。
+        self.assertEqual(status.stages["voice"].state, TaskState.FAILED)
         self.assertEqual(status.stages["director"].state, TaskState.PENDING)
         self.assertTrue((self.tmp / "script.json").exists(), "挂起前必须已落盘 script.json")
         self.assertFalse((self.tmp / "shots").exists(), "挂起时不应生成 shots/*.mp4")

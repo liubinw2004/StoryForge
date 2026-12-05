@@ -428,6 +428,21 @@ class TaskManager:
             self.append_log(task_id, "脚本无对白，跳过配音阶段")
             return True
 
+        # 预检：没有任何音色来源时，逐镜必然全部失败并静默降级为无声成片，
+        # 用户往往等到成片没声音才发现。此处提前拦下并给出可操作的指引。
+        # 不终止任务——voice 阶段在确认门之前，用户仍可在确认区为角色分配音色后重配。
+        if not self._has_any_voice_source(script, config):
+            hint = (
+                "未配置任何音色：请在「配音配置」中选择默认音色或旁白音色，"
+                "或在分镜确认区为每个角色分配音色后重新配音"
+            )
+            _log.warning("[pipeline:%s] 跳过配音：%s", task_id, hint)
+            self.update_stage(
+                task_id, StageName.VOICE, TaskState.FAILED, "未配置音色（降级无声）", 0.0
+            )
+            self.append_log(task_id, f"配音已跳过，成片将无声：{hint}")
+            return True
+
         started = time.perf_counter()
         gen = VoiceGenerator(config)
         scorer = VoiceScorer() if config.voice_consistency_lock else None
@@ -512,6 +527,28 @@ class TaskManager:
             f"{ok_count}/{len(shots)} 镜已配音", elapsed,
         )
         return True
+
+    @staticmethod
+    def _has_any_voice_source(script, config) -> bool:
+        """是否存在至少一个可用的音色锚点来源。
+
+        兜底链与 :meth:`_run_voice_stage` 中的实际解析保持一致：
+        角色自身音色 → 默认音色 → 首个角色音色（旁白另看 ``narrator_voice_id``）。
+        任一环节能给出非空锚点即视为有来源。
+
+        Args:
+            script: 脚本（含角色表）。
+            config: 全局配置。
+
+        Returns:
+            ``True`` 表示至少有一条配音能拿到音色锚点。
+        """
+        if config.default_voice_id or config.narrator_voice_id:
+            return True
+        return any(
+            not VoiceGenerator.resolve_voice_ref(character, config).is_empty()
+            for character in script.characters
+        )
 
     def _voice_one_shot(
         self,
