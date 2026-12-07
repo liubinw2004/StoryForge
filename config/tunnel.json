@@ -15,5 +15,21 @@
   "voice_server_script": "E:\\VoxCPM2\\voxcpm-fluent-gui\\inference_server.py",
   "voice_workdir": "E:\\VoxCPM2\\voxcpm-fluent-gui",
   "voice_port": 8100,
-  "voice_ready_timeout": 240
+  "voice_ready_timeout": 240,
+
+  "_comment_video": "MiniMax H3 视频服务本地拉起参数；video_enabled=false 或 video_provider 非 minimax_h3 时整段跳过。video_force=true 则无视 provider 一律拉起。",
+  "video_enabled": true,
+  "video_force": false,
+  "comfy_root": "F:\\第六阶段《AI短片与AI Coding》\\ASSET\\11.MinimaxH3\\MiniMaxH3\\ComfyUI_windows_portable",
+  "comfy_python": "",
+  "comfy_main": "ComfyUI\\main.py",
+  "comfy_pre_args": ["-s"],
+  "comfy_extra_args": ["--windows-standalone-build"],
+  "comfy_port": 8188,
+  "comfy_ready_timeout": 180,
+  "h3_python": "",
+  "h3_server_script": "E:\\ai\\h3_api\\h3_server.py",
+  "h3_workdir": "E:\\ai\\h3_api",
+  "h3_port": 8200,
+  "h3_ready_timeout": 120
 }

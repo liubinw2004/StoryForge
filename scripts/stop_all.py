@@ -1,4 +1,4 @@
-"""StoryForge 一键停止器：关闭 SSH 隧道、配音服务与本地 Web 服务。
+"""StoryForge 一键停止器：关闭 SSH 隧道、配音服务、H3 视频服务与本地 Web 服务。
 
 由纯 ASCII 的 ``stop_all.bat`` 调用（约定同 ``start_all.bat``）。
 
@@ -6,6 +6,8 @@
 
 - 隧道：监听 LLM 本地端口的进程，且映像名以 ``ssh`` 开头；
 - 配音服务：监听 VoxCPM2 端口的进程，且命令行包含 ``inference_server.py``；
+- ComfyUI：监听 8188 的进程，且命令行包含 ``comfyui``；
+- h3_api：监听 8200 的进程，且命令行包含 ``h3_server.py``；
 - Web 服务：监听 8000–8029 的进程，且映像名为 ``python*``、命令行包含
   ``storyforge`` / ``launcher.py`` / ``boot_all.py`` / ``uvicorn``。
 
@@ -29,6 +31,10 @@ _WEB_PORTS = range(8000, 8030)  # 与 app.main 的端口探测范围一致
 _OWN_MARKERS = ("storyforge", "launcher.py", "boot_all.py", "uvicorn")
 _VOICE_MARKERS = ("inference_server.py",)
 _DEFAULT_VOICE_PORT = 8100
+_COMFY_MARKERS = ("comfyui",)
+_DEFAULT_COMFY_PORT = 8188
+_H3_MARKERS = ("h3_server.py",)
+_DEFAULT_H3_PORT = 8200
 
 _CREATE_NO_WINDOW = 0x08000000
 
@@ -145,6 +151,34 @@ def _voice_port() -> int:
     return int(match.group(1)) if (match and match.group(1)) else _DEFAULT_VOICE_PORT
 
 
+def _tunnel_port(key: str, default: int) -> int:
+    """从 ``config/tunnel.json`` 读取端口（缺失时回退默认值）。"""
+    tunnel = _read_json(_PROJECT_ROOT / "config" / "tunnel.json")
+    value = tunnel.get(key)
+    try:
+        return int(value) if value else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _collect_marked(
+    targets: list[tuple[str, int, str]],
+    name: str,
+    port: int,
+    markers: tuple[str, ...],
+) -> None:
+    """把「端口被监听且命令行命中标记」的进程加入待停列表（否则打印跳过原因）。"""
+    pid = _listening_pids([port]).get(port)
+    if pid is None:
+        print(f"[{name}] 端口 {port} 无监听进程，已停止")
+        return
+    cmdline = _pid_cmdline(pid).lower()
+    if any(marker in cmdline for marker in markers):
+        targets.append((name, pid, f"127.0.0.1:{port}"))
+    else:
+        print(f"[{name}] 端口 {port} 被 PID {pid} 占用，非本项目服务，跳过")
+
+
 def main() -> int:
     """停止隧道与 Web 服务。
 
@@ -182,6 +216,14 @@ def main() -> int:
             targets.append(("配音服务", pid, f"127.0.0.1:{voice_port}"))
         else:
             print(f"[配音] 端口 {voice_port} 被 PID {pid} 占用，非 VoxCPM2，跳过")
+
+    # --- H3 视频服务（ComfyUI + h3_api） ---
+    _collect_marked(
+        targets, "ComfyUI", _tunnel_port("comfy_port", _DEFAULT_COMFY_PORT), _COMFY_MARKERS
+    )
+    _collect_marked(
+        targets, "h3_api", _tunnel_port("h3_port", _DEFAULT_H3_PORT), _H3_MARKERS
+    )
 
     # --- Web 服务 ---
     listening = _listening_pids(_WEB_PORTS)

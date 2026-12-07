@@ -4,7 +4,7 @@
 的约定一致：**bat 里只放 ASCII 命令，全部中文 UX 与编排逻辑放在本文件**，
 避免 cmd 的 GBK 代码页把中文按错误编码解析、破坏 bat 的分词。
 
-职责（五步，全部幂等，可重复双击）：
+职责（六步，全部幂等，可重复双击）：
 
 1. **远端 LLM**：通过 SSH 探测 GPU 主机上 ``llama-server`` 是否在跑；不在跑则
    异步下发 ``start_llm.sh``。服务器重启后 llama.cpp 不会自启，这一步就是补上它；
@@ -15,10 +15,13 @@
 4. **配音服务**：拉起本机 VoxCPM2 推理服务（端口 8100）并等模型加载完。
    仅在 ``voice_provider=voxcpm2`` 时执行；已在跑则直接复用。
    **失败不阻断出片**，仅降级为无声成片；
-5. **启动服务**：交给 ``app.main.run()``，与 ``start.bat`` 完全同一条启动路径。
+5. **H3 视频服务**：拉起本机 ComfyUI（端口 8188）与 ``h3_api`` 封装服务（端口 8200）。
+   仅在 ``video_provider=minimax_h3`` 时执行；已在跑则直接复用。
+   **失败不阻断启动**，仅提示该 provider 暂不可用；
+6. **启动服务**：交给 ``app.main.run()``，与 ``start.bat`` 完全同一条启动路径。
 
 隧道参数默认取当前生产环境，可在 ``config/tunnel.json`` 覆盖；
-配音服务的 Python 环境、脚本路径、端口与等待上限同样在该文件配置。
+配音服务与 H3 服务的 Python 环境、脚本路径、端口与等待上限同样在该文件配置。
 """
 
 from __future__ import annotations
@@ -63,6 +66,28 @@ DEFAULT_TUNNEL: dict = {
     "voice_port": 8100,
     # 模型冷加载实测约 30–90 秒。
     "voice_ready_timeout": 240,
+    # MiniMax H3 视频服务（本机 ComfyUI + h3_api 封装）。
+    # video_enabled=false 或 video_provider 非 minimax_h3 时整段跳过；
+    # video_force=true 则无视当前 provider 一律拉起（显存够用时想随时待命可用）。
+    "video_enabled": True,
+    "video_force": False,
+    # ComfyUI 便携包根目录（内含 python_embeded 与 ComfyUI\main.py）
+    "comfy_root": (
+        "F:\\第六阶段《AI短片与AI Coding》\\ASSET\\11.MinimaxH3"
+        "\\MiniMaxH3\\ComfyUI_windows_portable"
+    ),
+    "comfy_python": "",  # 留空则用 <comfy_root>\python_embeded\python.exe
+    "comfy_main": "ComfyUI\\main.py",
+    "comfy_pre_args": ["-s"],
+    "comfy_extra_args": ["--windows-standalone-build"],
+    "comfy_port": 8188,
+    "comfy_ready_timeout": 180,
+    # h3_api 封装服务（E:\ai\h3_api\h3_server.py）
+    "h3_python": "",  # 留空则复用本项目 .venv（已装 fastapi/uvicorn/httpx）
+    "h3_server_script": r"E:\ai\h3_api\h3_server.py",
+    "h3_workdir": r"E:\ai\h3_api",
+    "h3_port": 8200,
+    "h3_ready_timeout": 120,
 }
 
 _CREATE_NO_WINDOW = 0x08000000
@@ -201,6 +226,19 @@ def _kill_pid(pid: int) -> bool:
     return proc.returncode == 0
 
 
+def _pid_cmdline(pid: int) -> str:
+    """返回进程命令行（取不到返回空串）。"""
+    script = (
+        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}')"
+        ".CommandLine"
+    )
+    proc = _run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        timeout=25,
+    )
+    return (proc.stdout or "").strip()
+
+
 # --------------------------------------------------------------------------- #
 # 配音服务（VoxCPM2）
 # --------------------------------------------------------------------------- #
@@ -260,7 +298,7 @@ def _start_voice_service(cfg: dict) -> tuple[bool, str]:
         # Windows 上用 WMI（Win32_Process.Create）拉起：子进程直接挂在 WmiPrvSE 下，
         # 不继承本进程的生命周期——双击 bat 后关掉窗口，服务照常存活。
         # （单纯 DETACHED_PROCESS 在被父进程回收时仍会被带走。）
-        return _start_via_wmi(python_exe, script, workdir)
+        return _start_via_wmi(python_exe, script, workdir, tag="voice")
 
     kwargs: dict = {
         "cwd": workdir or None,
@@ -276,25 +314,42 @@ def _start_voice_service(cfg: dict) -> tuple[bool, str]:
     return True, "已下发启动命令"
 
 
-def _start_via_wmi(python_exe: str, script: str, workdir: str) -> tuple[bool, str]:
+def _start_via_wmi(
+    python_exe: str,
+    script: str,
+    workdir: str,
+    *,
+    pre_args: list[str] | tuple[str, ...] = (),
+    extra_args: list[str] | tuple[str, ...] = (),
+    tag: str = "proc",
+) -> tuple[bool, str]:
     """通过 WMI 创建进程（Windows 专用，保证与调用方进程树彻底解耦）。
 
     Args:
         python_exe: Python 解释器路径。
         script: 服务脚本路径。
-        workdir: 工作目录。
+        workdir: 工作目录（空串表示不指定）。
+        pre_args: 插在解释器与脚本之间的参数（如 ``-s``）。
+        extra_args: 追加到命令行末尾的额外参数。
+        tag: 临时 ``.ps1`` 的文件名标签，便于排查。
 
     Returns:
         ``(是否已下发, 说明文本)``。
     """
-    command = f'"{python_exe}" "{script}"'
+    parts = [f'"{python_exe}"']
+    parts += [str(a) for a in pre_args]
+    parts.append(f'"{script}"')
+    parts += [str(a) for a in extra_args]
+    command = " ".join(parts)
     arguments = f"@{{CommandLine='{command}'"
     if workdir:
         arguments += f"; CurrentDirectory='{workdir}'"
     arguments += "}"
 
     # 命令行内含双引号，经 powershell -Command 传递会被二次解析破坏，
-    # 故落地为临时 .ps1（纯 ASCII）再执行，规避转义地狱。
+    # 故落地为临时 .ps1 再执行，规避转义地狱。
+    # 路径可能含中文（ComfyUI 装在中文目录下），必须带 BOM 写成 UTF-8，
+    # 否则 Windows PowerShell 5.1 会按 ANSI 解码导致路径乱码、启动失败。
     ps_body = (
         "$ErrorActionPreference = 'Stop'\n"
         "$p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
@@ -303,10 +358,10 @@ def _start_via_wmi(python_exe: str, script: str, workdir: str) -> tuple[bool, st
         "throw \"Win32_Process.Create failed: $($p.ReturnValue)\" }\n"
         "Write-Output \"PID=$($p.ProcessId)\"\n"
     )
-    tmp_ps1 = _PROJECT_ROOT / "logs" / "_start_voice.ps1"
+    tmp_ps1 = _PROJECT_ROOT / "logs" / f"_start_{tag}.ps1"
     try:
         tmp_ps1.parent.mkdir(parents=True, exist_ok=True)
-        tmp_ps1.write_text(ps_body, encoding="ascii")
+        tmp_ps1.write_text(ps_body, encoding="utf-8-sig")
     except OSError as exc:
         return False, f"无法写入临时启动脚本：{exc}"
 
@@ -389,6 +444,256 @@ def _ensure_voice_service(cfg: dict, total: int) -> bool:
 
     _detail(f"[提示] 等待 {timeout} 秒后 VoxCPM2 仍未就绪")
     return False
+
+
+# --------------------------------------------------------------------------- #
+# H3 视频服务（ComfyUI + h3_api）
+# --------------------------------------------------------------------------- #
+def _video_provider() -> str:
+    """从 ``config/config.json`` 读取视频提供方（读不到返回空串）。"""
+    cfg = _read_json(_PROJECT_ROOT / "config" / "config.json")
+    return str(cfg.get("video_provider") or "").strip().lower()
+
+
+def _http_json(url: str, timeout: float = 3.0) -> tuple[int, dict] | None:
+    """请求一个 JSON 端点（显式禁用代理）。
+
+    Args:
+        url: 完整 URL。
+        timeout: 单次请求超时。
+
+    Returns:
+        ``(HTTP 状态码, 解析后的 JSON)``；**连接被拒/超时** 返回 ``None``。
+        非 JSON 响应体按空字典处理。
+    """
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    raw = b""
+    status = 200
+    try:
+        with opener.open(url, timeout=timeout) as resp:
+            raw = resp.read()
+            status = int(getattr(resp, "status", 200) or 200)
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        try:
+            raw = exc.read()
+        except Exception:
+            raw = b""
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace")) if raw else {}
+    except ValueError:
+        payload = {}
+    return status, (payload if isinstance(payload, dict) else {})
+
+
+def _comfy_ready(port: int) -> bool:
+    """ComfyUI 是否已应答（``/system_stats`` 返回 200）。"""
+    result = _http_json(f"http://127.0.0.1:{port}/system_stats", timeout=5.0)
+    return result is not None and result[0] == 200
+
+
+def _h3_ready(port: int) -> bool:
+    """h3_api 是否就绪（``/health`` 返回 200 且 ``ok`` 为真）。
+
+    Note:
+        ComfyUI 未起来时 h3_api 会回 503「ComfyUI 不可达」，此时进程其实是活的，
+        但不能算就绪——继续等或让上层给出提示。
+    """
+    result = _http_json(f"http://127.0.0.1:{port}/health", timeout=5.0)
+    if result is None:
+        return False
+    status, payload = result
+    return status == 200 and bool(payload.get("ok"))
+
+
+def _comfy_paths(cfg: dict) -> tuple[str, str, str]:
+    """解析 ComfyUI 的解释器、入口脚本与工作目录。
+
+    Returns:
+        ``(python_exe, main_script, workdir)``；配置缺失时相应字段为空串。
+    """
+    root = str(cfg.get("comfy_root") or "").rstrip("\\/")
+    if not root or not Path(root).is_dir():
+        return "", "", root
+    python_exe = str(cfg.get("comfy_python") or "") or str(
+        Path(root) / "python_embeded" / "python.exe"
+    )
+    main_rel = str(cfg.get("comfy_main") or "ComfyUI\\main.py")
+    main_script = str(Path(root) / main_rel)
+    return python_exe, main_script, root
+
+
+def _start_comfy(cfg: dict) -> tuple[bool, str]:
+    """以独立进程拉起 ComfyUI（等价于双击 ``run_nvidia_gpu.bat``）。"""
+    python_exe, main_script, workdir = _comfy_paths(cfg)
+    if not workdir or not Path(workdir).is_dir():
+        return False, f"找不到 ComfyUI 目录：{workdir or '(未配置 comfy_root)'}"
+    if not python_exe or not Path(python_exe).is_file():
+        return False, f"找不到 ComfyUI 的 Python：{python_exe or '(未配置)'}"
+    if not Path(main_script).is_file():
+        return False, f"找不到 ComfyUI 入口：{main_script}"
+
+    extra = [str(a) for a in (cfg.get("comfy_extra_args") or [])]
+    pre = [str(a) for a in (cfg.get("comfy_pre_args") or [])]
+
+    if os.name == "nt":
+        return _start_via_wmi(
+            python_exe, main_script, workdir,
+            pre_args=pre, extra_args=extra, tag="comfy",
+        )
+
+    try:
+        subprocess.Popen(
+            [python_exe, *pre, main_script, *extra],
+            cwd=workdir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"启动失败：{exc}"
+    return True, "已下发启动命令"
+
+
+def _start_h3_api(cfg: dict) -> tuple[bool, str]:
+    """以独立进程拉起 ``h3_api`` 封装服务。"""
+    script = str(cfg.get("h3_server_script") or "")
+    workdir = str(cfg.get("h3_workdir") or "")
+    python_exe = str(cfg.get("h3_python") or "") or sys.executable
+
+    if not script or not Path(script).is_file():
+        return False, f"找不到 h3_api 脚本：{script or '(未配置 h3_server_script)'}"
+    if not Path(python_exe).is_file():
+        return False, f"找不到 h3_api 的 Python：{python_exe}"
+    if workdir and not Path(workdir).is_dir():
+        return False, f"工作目录不存在：{workdir}"
+
+    if os.name == "nt":
+        return _start_via_wmi(python_exe, script, workdir, tag="h3api")
+
+    try:
+        subprocess.Popen(
+            [python_exe, script],
+            cwd=workdir or None,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"启动失败：{exc}"
+    return True, "已下发启动命令"
+
+
+def _wait_http(ready, port: int, timeout: int, label: str) -> bool:
+    """轮询 ``ready(port)`` 直到为真或超时。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if ready(port):
+            return True
+        time.sleep(3)
+    _detail(f"[提示] 等待 {timeout} 秒后 {label} 仍未就绪")
+    return False
+
+
+def _ensure_comfy(cfg: dict) -> bool:
+    """确保 ComfyUI 可用（幂等）。
+
+    Returns:
+        ``True`` 表示 ComfyUI 已应答；``False`` 表示拉不起来或超时。
+    """
+    port = int(cfg.get("comfy_port") or 8188)
+
+    if _comfy_ready(port):
+        _detail(f"ComfyUI 已在运行（端口 {port}），直接复用")
+        return True
+
+    pid = _port_pid(port)
+    if pid is not None:
+        image = _pid_image(pid)
+        cmdline = _pid_cmdline(pid).lower()
+        if "python" not in image or "comfyui" not in cmdline:
+            _detail(f"[提示] 端口 {port} 被 {image or '未知进程'}（PID {pid}）占用，"
+                    "非 ComfyUI，跳过拉起")
+            return False
+        _detail(f"ComfyUI 进程在（PID {pid}），仍在启动中，继续等待 ...")
+    else:
+        _detail("ComfyUI 未运行，正在拉起 ...")
+        ok, message = _start_comfy(cfg)
+        if not ok:
+            _detail(f"[提示] {message}")
+            return False
+        _detail(message + "（首次加载插件与模型索引约 20–60 秒）")
+
+    timeout = int(cfg.get("comfy_ready_timeout") or 180)
+    if not _wait_http(_comfy_ready, port, timeout, "ComfyUI"):
+        return False
+    _detail("ComfyUI 已就绪")
+    return True
+
+
+def _ensure_h3_api(cfg: dict) -> bool:
+    """确保 ``h3_api`` 封装服务可用（幂等）。
+
+    Returns:
+        ``True`` 表示 ``/health`` 已返回 ``ok``；``False`` 表示不可用。
+    """
+    port = int(cfg.get("h3_port") or 8200)
+
+    if _h3_ready(port):
+        _detail(f"h3_api 已在运行（端口 {port}），直接复用")
+        return True
+
+    pid = _port_pid(port)
+    if pid is not None:
+        image = _pid_image(pid)
+        cmdline = _pid_cmdline(pid).lower()
+        if "python" not in image or "h3_server.py" not in cmdline:
+            _detail(f"[提示] 端口 {port} 被 {image or '未知进程'}（PID {pid}）占用，"
+                    "非 h3_api，跳过拉起")
+            return False
+        _detail(f"h3_api 进程在（PID {pid}），仍未就绪，继续等待 ...")
+    else:
+        _detail("h3_api 未运行，正在拉起 ...")
+        ok, message = _start_h3_api(cfg)
+        if not ok:
+            _detail(f"[提示] {message}")
+            return False
+        _detail(message)
+
+    timeout = int(cfg.get("h3_ready_timeout") or 120)
+    if not _wait_http(_h3_ready, port, timeout, "h3_api"):
+        return False
+    _detail("h3_api 已就绪")
+    return True
+
+
+def _ensure_h3_service(cfg: dict) -> bool:
+    """确保 MiniMax H3 链路可用（ComfyUI → h3_api，幂等）。
+
+    Returns:
+        ``True`` 表示 H3 已就绪或**按预期跳过**；
+        ``False`` 表示拉不起来（调用方只提示，不阻断启动）。
+    """
+    if not cfg.get("video_enabled"):
+        _detail("已按配置跳过 H3 服务（video_enabled=false）")
+        return True
+
+    provider = _video_provider()
+    if provider != "minimax_h3" and not cfg.get("video_force"):
+        _detail(f"当前视频提供方为 {provider or '未配置'}，无需拉起 MiniMax H3")
+        _detail("（想让它常驻待命，可把 config/tunnel.json 的 video_force 设为 true）")
+        return True
+
+    comfy_ok = _ensure_comfy(cfg)
+    if not comfy_ok:
+        _detail("ComfyUI 不可用，MiniMax H3 无法出片（可在前端改用其他视频提供方）")
+        return False
+
+    return _ensure_h3_api(cfg)
 
 
 # --------------------------------------------------------------------------- #
@@ -697,13 +1002,13 @@ def main() -> int:
 
     print(_rule())
     print("   StoryForge 一键启动")
-    print("   远程 LLM → SSH 隧道 → 配音服务 → 本地服务")
+    print("   远程 LLM → SSH 隧道 → 配音服务 → H3 视频服务 → 本地服务")
     print(_rule())
     print()
 
     mode, local_port, base_url = _llm_endpoint()
     tunnel_cfg = _load_tunnel_config()
-    total = 5
+    total = 6
 
     needs_tunnel = mode == "openai" and _base_url_is_local(base_url)
     if needs_tunnel and tunnel_cfg["local_port"] != local_port:
@@ -712,10 +1017,14 @@ def main() -> int:
     if not needs_tunnel:
         print(f"[提示] 当前 LLM 模式为 {mode}（{base_url}），无需远程隧道，直接启动服务。")
         print()
-        # 配音服务与 LLM 无关，这里也要拉起
+        # 配音服务与 H3 服务都与 LLM 无关，这里也要拉起
         _step(1, total, "检查配音服务（VoxCPM2）")
         if not _ensure_voice_service(tunnel_cfg, total):
             _detail("配音服务不可用，成片将无声（不影响出片）")
+        print()
+        _step(2, total, "检查 MiniMax H3 视频服务（ComfyUI + h3_api）")
+        if not _ensure_h3_service(tunnel_cfg):
+            _detail("H3 服务不可用，如需使用请在前端改回可用的视频提供方")
         print()
         if check_only:
             print("自检通过（--check 模式，未启动 Web 服务）。")
@@ -778,8 +1087,14 @@ def main() -> int:
     if not _ensure_voice_service(tunnel_cfg, total):
         _detail("配音服务不可用，成片将无声（不影响出片）")
 
-    # ---------------- 第 5 步：服务 ----------------
-    _step(5, total, "启动 StoryForge 服务")
+    # ---------------- 第 5 步：H3 视频服务 ----------------
+    # 同样与 LLM 无关：失败只提示，绝不阻断启动。
+    _step(5, total, "检查 MiniMax H3 视频服务（ComfyUI + h3_api）")
+    if not _ensure_h3_service(tunnel_cfg):
+        _detail("H3 服务不可用，如需使用请在前端改回可用的视频提供方")
+
+    # ---------------- 第 6 步：服务 ----------------
+    _step(6, total, "启动 StoryForge 服务")
     if check_only:
         _detail("自检通过（--check 模式，未启动 Web 服务）")
         print()

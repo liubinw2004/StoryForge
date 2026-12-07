@@ -1,6 +1,6 @@
 @echo off
 REM ===================================================================
-REM  StoryForge - one-click shutdown (tunnel + local web app).
+REM  StoryForge - one-click shutdown (tunnel + voice + H3 video + local web app).
 REM  ASCII only, on purpose (see start_all.bat).
 REM  Chinese UX text lives in scripts\stop_all.py.
 REM ===================================================================
