@@ -231,10 +231,15 @@ class TestDeletionThoroughness(unittest.TestCase):
 
     def test_adapters_registry_only_video(self) -> None:
         from app.services.adapters import ADAPTER_REGISTRY
-        self.assertEqual(set(ADAPTER_REGISTRY), {VideoProvider.MOCK, VideoProvider.RUNNINGHUB})
+        self.assertEqual(
+            set(ADAPTER_REGISTRY),
+            {VideoProvider.MOCK, VideoProvider.RUNNINGHUB, VideoProvider.MINIMAX_H3},
+        )
 
     def test_enum_only_video(self) -> None:
-        self.assertEqual({p.value for p in VideoProvider}, {"mock", "runninghub"})
+        self.assertEqual(
+            {p.value for p in VideoProvider}, {"mock", "runninghub", "minimax_h3"}
+        )
 
 
 # --------------------------------------------------------------------------- #

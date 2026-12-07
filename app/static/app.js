@@ -155,6 +155,12 @@
       rh_duration_field_name: $("rhDurationFieldName").value.trim(),
       rh_seed_node_id: $("rhSeedNodeId").value.trim(),
       rh_seed_field_name: $("rhSeedFieldName").value.trim(),
+      // ---- MiniMax H3 本地 ComfyUI 增量 ----
+      h3_base_url: $("h3BaseUrl").value.trim() || "http://127.0.0.1:8200",
+      h3_steps: clampInt($("h3Steps").value, 1, 100, 20),
+      h3_ref_image_size: $("h3RefImageSize").value,
+      h3_timeout: clampInt($("h3Timeout").value, 60, 14400, 3600),
+      h3_use_turbo: $("h3UseTurbo").checked,
       // ---- 人声一致性增量 ----
       voice_provider: selectedRadio("voice_provider"),
       voice_base_url: $("voiceBaseUrl").value.trim(),
@@ -219,6 +225,13 @@
     $("rhSeedNodeId").value = cfg.rh_seed_node_id || "9";
     $("rhSeedFieldName").value = cfg.rh_seed_field_name || "seed";
 
+    // MiniMax H3 本地 ComfyUI（缺省回退后端默认值）
+    $("h3BaseUrl").value = cfg.h3_base_url || "http://127.0.0.1:8200";
+    $("h3Steps").value = (cfg.h3_steps == null ? 20 : Number(cfg.h3_steps));
+    $("h3RefImageSize").value = cfg.h3_ref_image_size || "match";
+    $("h3Timeout").value = (cfg.h3_timeout == null ? 3600 : Number(cfg.h3_timeout));
+    $("h3UseTurbo").checked = cfg.h3_use_turbo === true;
+
     $("resolutionSelect").value = cfg.resolution || "720p";
     $("styleSelect").value = cfg.style || "realistic";
     $("shotCountSelect").value = String(cfg.shot_count || 4);
@@ -266,6 +279,15 @@
       el.disabled = isMock;
     });
     $("videoConfigFields").style.opacity = isMock ? "0.55" : "1";
+
+    // RunningHub / MiniMax H3 各自只显示自己的参数块，避免混淆
+    var isH3 = (provider === "minimax_h3");
+    var isRh = (provider === "runninghub");
+    var rhBlocks = document.querySelectorAll("[data-video-block='runninghub']");
+    rhBlocks.forEach(function (el) { el.classList.toggle("hidden", !isRh); });
+    $("h3ConfigFields").classList.toggle("hidden", !isH3);
+    // API Key / Base URL 是 RunningHub 专属；H3 走本机服务，无需这两项
+    $("videoConfigFields").classList.toggle("hidden", isH3);
 
     // 配音：Mock 模式下无需调参，整块置灰（但不下拉清空，避免切回来丢配置）
     var voiceProvider = selectedRadio("voice_provider");
@@ -463,8 +485,9 @@
       review: !!$("reviewToggle").checked      // 增量：生成前确认分镜（默认勾选）
     };
     var provider = selectedRadio("video_provider");
-    if (provider !== "mock") {
-      if (!window.confirm("当前使用真实视频接口（" + provider + "），可能产生费用。确认继续？")) { return; }
+    // 只有 RunningHub 按次计费；MiniMax H3 跑本地 GPU，零调用成本，不弹费用确认
+    if (provider === "runninghub") {
+      if (!window.confirm("当前使用 RunningHub 真实视频接口，按次计费可能产生费用。确认继续？")) { return; }
     }
 
     await saveConfig(true);

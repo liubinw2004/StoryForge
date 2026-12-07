@@ -117,6 +117,16 @@ class Config(BaseModel):
     rh_seed_node_id: str = "9"                    # 种子节点
     rh_seed_field_name: str = "seed"
 
+    # ---- MiniMax H3 本地 ComfyUI 增量（全部带默认值 → 旧 JSON 兼容）----
+    # 走本机 h3_api 服务（E:\ai\h3_api\h3_server.py），零调用成本但需 GPU 与 ~57GB 模型。
+    # 无需 API Key；base_url 指向 h3_api 而非 ComfyUI，适配器只认 /generate 与 /health。
+    h3_base_url: str = "http://127.0.0.1:8200"
+    h3_steps: int = Field(default=20, ge=1, le=100)          # 采样步数
+    h3_ref_image_size: str = "match"                          # match(快) / max(保真)
+    h3_use_turbo: bool = False                                # 挂 Lightning LoRA（配 4~8 步）
+    h3_timeout: int = Field(default=3600, ge=60, le=14400)    # 单段超时秒数
+    h3_megapixels: float = Field(default=0.4, ge=0.1, le=1.5)  # 像素数（官方表 0.2~0.98）
+
     def to_public(self) -> "Config":
         """返回 api_key 脱敏后的副本（不修改原始对象）。"""
         clone = self.model_copy(deep=True)

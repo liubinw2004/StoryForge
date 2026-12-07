@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.models.enums import VideoProvider
 from app.services.adapters.base import VideoError, VideoGeneratorInterface
+from app.services.adapters.minimax_h3_adapter import MiniMaxH3Adapter
 from app.services.adapters.mock_adapter import MockAdapter
 from app.services.adapters.runninghub_adapter import RunningHubAdapter
 
@@ -12,6 +13,7 @@ __all__ = [
     "VideoGeneratorInterface",
     "MockAdapter",
     "RunningHubAdapter",
+    "MiniMaxH3Adapter",
     "ADAPTER_REGISTRY",
 ]
 
@@ -19,4 +21,5 @@ __all__ = [
 ADAPTER_REGISTRY: dict[VideoProvider, type[VideoGeneratorInterface]] = {
     VideoProvider.MOCK: MockAdapter,
     VideoProvider.RUNNINGHUB: RunningHubAdapter,
+    VideoProvider.MINIMAX_H3: MiniMaxH3Adapter,
 }

@@ -56,6 +56,12 @@ _RH_STRING_FIELDS: tuple[str, ...] = (
 _RH_RETAIN_MIN: int = 10
 _RH_RETAIN_MAX: int = 180
 
+#: MiniMax H3 字符串字段：非法/空值删键回落默认（空 base_url 会让适配器连到空地址）。
+_H3_STRING_FIELDS: tuple[str, ...] = ("h3_base_url", "h3_ref_image_size")
+
+#: ``h3_ref_image_size`` 合法取值（其余值回退 ``match``）。
+_ALLOWED_H3_REF_SIZES: frozenset[str] = frozenset({"match", "max"})
+
 
 class ConfigStore:
     """配置存储（线程安全）。"""
@@ -264,6 +270,46 @@ class ConfigStore:
                     value,
                 )
                 data["rh_retain_seconds"] = max(_RH_RETAIN_MIN, min(_RH_RETAIN_MAX, value))
+
+        # ---- MiniMax H3 字段：非法值一律删键回落默认，避免 Pydantic 整份重置 ----
+        for key in _H3_STRING_FIELDS:
+            if key in data and (not isinstance(data[key], str) or not data[key].strip()):
+                _log.warning(
+                    "检测到非法的 %s=%r（应为非空字符串），已按缺省处理（其它配置保持不变）",
+                    key,
+                    data[key],
+                )
+                del data[key]
+
+        if "h3_ref_image_size" in data and data["h3_ref_image_size"] not in _ALLOWED_H3_REF_SIZES:
+            _log.warning(
+                "检测到非法的 h3_ref_image_size=%r（合法值：%s），已回退为 match",
+                data["h3_ref_image_size"],
+                "/".join(sorted(_ALLOWED_H3_REF_SIZES)),
+            )
+            data["h3_ref_image_size"] = "match"
+
+        # 数值字段：非数字（bool 视同非法）→ 删键；越界由 Pydantic 的 ge/le 兜底，
+        # 故这里只在类型非法时介入，避免脏值触发整份配置重置。
+        for key in ("h3_steps", "h3_timeout", "h3_megapixels"):
+            if key in data and (isinstance(data[key], bool) or not isinstance(data[key], (int, float))):
+                _log.warning(
+                    "检测到非法的 %s=%r（应为数值），已按缺省处理（其它配置保持不变）",
+                    key,
+                    data[key],
+                )
+                del data[key]
+
+        if "h3_use_turbo" in data:
+            coerced = ConfigStore._coerce_bool(data["h3_use_turbo"])
+            if coerced is None:
+                _log.warning(
+                    "检测到无法解析的 h3_use_turbo=%r（应为布尔值），已按缺省处理",
+                    data["h3_use_turbo"],
+                )
+                del data["h3_use_turbo"]
+            else:
+                data["h3_use_turbo"] = coerced
 
         return data
 

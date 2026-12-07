@@ -69,8 +69,9 @@
         <div class="radio-row">
           <label class="radio"><input type="radio" name="video_provider" value="mock" checked /> 模拟模式（Mock，零成本）</label>
           <label class="radio"><input type="radio" name="video_provider" value="runninghub" /> RunningHub（工作流 i2v）· 按次计费</label>
+          <label class="radio"><input type="radio" name="video_provider" value="minimax_h3" /> MiniMax H3（本地 ComfyUI）· 零调用成本</label>
         </div>
-        <div class="grid-2" id="videoConfigFields">
+        <div class="grid-2" id="videoConfigFields" data-video-block="runninghub">
           <label class="field">
             <span class="field-label">视频 API Key</span>
             <input id="videoApiKey" type="password" placeholder="Mock 模式无需填写" autocomplete="off" />
@@ -81,7 +82,7 @@
           </label>
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2" data-video-block="runninghub">
           <label class="field">
             <span class="field-label">工作流 ID（rh_workflow_id）</span>
             <input id="rhWorkflowId" type="text" placeholder="2084067455902765057" />
@@ -97,17 +98,17 @@
         </div>
 
         <div class="grid-2">
-          <label class="field">
+          <div class="field" data-video-block="runninghub">
             <span class="field-label">结果保留秒数（10–180）</span>
             <input id="rhRetainSeconds" type="number" min="10" max="180" step="1" value="180" />
-          </label>
+          </div>
           <div class="field">
             <span class="field-label">一致性选项</span>
             <label class="check"><input id="consistencyLock" type="checkbox" checked /> 提示词锁定卡（角色/场景外观锁定）</label>
           </div>
         </div>
 
-        <div class="grid-2">
+        <div class="grid-2" data-video-block="runninghub">
           <label class="field">
             <span class="field-label">首帧节点 node_id</span>
             <input id="rhFirstFrameNodeId" type="text" placeholder="4" />
@@ -141,7 +142,7 @@
             <input id="rhSeedFieldName" type="text" placeholder="seed" />
           </label>
         </div>
-        <p class="hint">
+        <p class="hint" data-video-block="runninghub">
           RunningHub <b>工作流 i2v</b>（图生视频，按次计费）：API Key 必填（复用「视频 API Key」，无需额外配置）。
           此模式会<b>串行</b>逐段生成：先上传一张「初始图」作为第 1 段首帧，第 2 段起自动用上一段尾帧衔接，
           每段生成完需在「③.6 逐段确认区」点「接受并继续」。Base URL 留空即用国内站
@@ -149,6 +150,47 @@
           <b>提示词锁定卡</b>：把角色/场景的固定外观写进提示词，跨镜头更一致。
           工作流节点参数一般保持默认即可；换用其它工作流模板时按模板实际节点号填写。
         </p>
+
+        <div id="h3ConfigFields">
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">H3 服务地址（h3_base_url）</span>
+              <input id="h3BaseUrl" type="text" placeholder="http://127.0.0.1:8200" />
+            </label>
+            <label class="field">
+              <span class="field-label">采样步数（h3_steps）</span>
+              <input id="h3Steps" type="number" min="1" max="100" step="1" value="20" />
+            </label>
+          </div>
+
+          <div class="grid-2">
+            <label class="field">
+              <span class="field-label">参考图尺寸（h3_ref_image_size）</span>
+              <select id="h3RefImageSize">
+                <option value="match">match（缩到生成分辨率，更快）</option>
+                <option value="max">max（保留更多细节，更慢）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">超时秒数（h3_timeout）</span>
+              <input id="h3Timeout" type="number" min="60" max="14400" step="60" value="3600" />
+            </label>
+          </div>
+
+          <div class="field">
+            <span class="field-label">加速选项</span>
+            <label class="check"><input id="h3UseTurbo" type="checkbox" /> 挂 Lightning LoRA（配合 4~8 步可大幅提速）</label>
+          </div>
+
+          <p class="hint">
+            <b>MiniMax H3（本地 ComfyUI）</b>：把首帧图当作参考图，驱动本机 ComfyUI（8188）上的
+            MiniMax H3 <code>ref2va</code> 工作流，<b>零调用成本</b>，但需要 GPU 与约 57GB 模型。
+            需先启动 <code>E:\ai\h3_api\h3_server.py</code>（默认监听 8200），点「测试视频接口」可探活。
+            分辨率由「宽高比 + 像素数」决定，会按下方所选画幅自动匹配到官方档位（不放大）。
+            <b>注意</b>：单段生成耗时较长（864x480 / 5 秒 / 20 步实测约 9 分钟），
+            启用 Lightning LoRA 并把步数降到 4~8 可显著提速。
+          </p>
+        </div>
       </div>
 
       <div class="field-group">

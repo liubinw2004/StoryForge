@@ -33,11 +33,13 @@ class VideoProvider(str, Enum):
     """视频生成提供方（适配器路由键）。
 
     - ``MOCK``：P0 必装，FFmpeg 占位视频，零成本；
-    - ``RUNNINGHUB``：真实 API，RunningHub **工作流 i2v**（图生视频，按次计费）。
+    - ``RUNNINGHUB``：真实 API，RunningHub **工作流 i2v**（图生视频，按次计费）；
+    - ``MINIMAX_H3``：本地 ComfyUI + MiniMax H3 模型（参考图生视频，零调用成本，需 GPU）。
     """
 
     MOCK = "mock"                # P0 必装：FFmpeg 占位视频，零成本
     RUNNINGHUB = "runninghub"    # 真实 API：RunningHub 工作流 i2v（图生视频，按次计费）
+    MINIMAX_H3 = "minimax_h3"    # 本地 ComfyUI：MiniMax H3 ref2va（零调用成本，需 GPU）
 
     @property
     def label(self) -> str:
@@ -45,6 +47,7 @@ class VideoProvider(str, Enum):
         return {
             "mock": "模拟模式（Mock，零成本）",
             "runninghub": "RunningHub（工作流 i2v）",
+            "minimax_h3": "MiniMax H3（本地 ComfyUI）",
         }[self.value]
 
 

@@ -47,10 +47,25 @@ _REMOVED_PROVIDER_TOKENS = ("kling", "seedance", "minimax", "generic", "hailuo")
 #: RunningHub 工作流底层模型名（MiniMax H3 FL2VA）是**模型名**、非 provider；
 #: 扫描前先剥离该合法别名，剥离后仍残留 provider 字样才判负。
 _MODEL_NAME_ALIASES = ("minimax h3",)
+#: **当前合法**的 provider 标识（MiniMax H3 本地 ComfyUI）与其模块名。
+#: 旧的 ``minimax`` provider 早已下线，但 ``minimax_h3`` 是新增的合法提供方，
+#: 扫描前必须一并剥离，否则会误判为「已下线 provider 复活」。
+_LEGAL_H3_TOKENS = (
+    "minimax_h3",
+    "minimax_h3_adapter",
+    "minimaxh3",
+    "minimax h3",
+)
 
 
 def _strip_model_aliases(text: str) -> str:
-    """剥离合法的 MiniMax-H3 模型名别名，供 provider 残留判定使用（大小写不敏感）。"""
+    """剥离合法的 MiniMax-H3 模型名与新增 provider 标识，供 provider 残留判定使用。
+
+    先剥离较长的合法标识（含 ``minimax_h3``），再剥离模型名别名；
+    顺序很重要：否则 ``minimax`` 会先被当作残留令牌命中。
+    """
+    for alias in _LEGAL_H3_TOKENS:
+        text = re.sub(re.escape(alias), "", text, flags=re.IGNORECASE)
     for alias in _MODEL_NAME_ALIASES:
         text = re.sub(re.escape(alias), "", text, flags=re.IGNORECASE)
     return text
@@ -568,10 +583,15 @@ class TestDeletionThoroughness(unittest.TestCase):
     """已下线 provider 与自建图像组件应被彻底删除，源码无残留。"""
 
     def test_enum_only_mock_and_runninghub(self) -> None:
-        self.assertEqual({p.value for p in VideoProvider}, {"mock", "runninghub"})
+        self.assertEqual(
+            {p.value for p in VideoProvider}, {"mock", "runninghub", "minimax_h3"}
+        )
 
     def test_registry_only_mock_and_runninghub(self) -> None:
-        self.assertEqual(set(ADAPTER_REGISTRY), {VideoProvider.MOCK, VideoProvider.RUNNINGHUB})
+        self.assertEqual(
+            set(ADAPTER_REGISTRY),
+            {VideoProvider.MOCK, VideoProvider.RUNNINGHUB, VideoProvider.MINIMAX_H3},
+        )
 
     def test_removed_adapter_modules_do_not_import(self) -> None:
         for mod in ("kling", "seedance", "minimax", "generic", "image_base", "image_mock_adapter",
@@ -582,10 +602,17 @@ class TestDeletionThoroughness(unittest.TestCase):
 
     def test_adapters_dir_has_no_removed_files(self) -> None:
         files = {p.name for p in _ADAPTERS_DIR.glob("*.py")}
-        for token in ("kling", "seedance", "minimax", "generic", "image_"):
+        for token in ("kling", "seedance", "generic", "image_"):
             self.assertFalse(
                 any(f.startswith(token) for f in files), f"adapters 残留 {token} 文件：{files}"
             )
+        # ``minimax`` 前缀曾属于已下线 provider；现在只允许新增的 minimax_h3_adapter
+        minimax_files = {f for f in files if f.startswith("minimax")}
+        self.assertEqual(
+            minimax_files,
+            {"minimax_h3_adapter.py"},
+            f"adapters 下的 minimax* 文件异常：{minimax_files}",
+        )
 
     def test_app_source_has_no_provider_residue(self) -> None:
         """app/ 源码不得残留已下线 provider 字样（先剥离合法模型名别名）。"""
@@ -603,8 +630,9 @@ class TestDeletionThoroughness(unittest.TestCase):
     def test_static_assets_have_no_provider_residue(self) -> None:
         for name in ("index.html", "app.js"):
             text = (Paths.STATIC_DIR / name).read_text(encoding="utf-8").lower()
+            stripped = _strip_model_aliases(text)
             for tok in _REMOVED_PROVIDER_TOKENS:
-                self.assertNotIn(tok, text, f"{name} 残留 {tok}")
+                self.assertNotIn(tok, stripped, f"{name} 残留 {tok}")
 
 
 # --------------------------------------------------------------------------- #
@@ -620,8 +648,10 @@ class TestFrontendWiring(unittest.TestCase):
 
     def test_video_provider_radios_exactly_two(self) -> None:
         values = re.findall(r'name="video_provider"\s+value="([^"]+)"', self.html)
-        self.assertEqual(set(values), {"mock", "runninghub"}, f"radio 取值异常：{values}")
-        self.assertEqual(len(values), 2)
+        self.assertEqual(
+            set(values), {"mock", "runninghub", "minimax_h3"}, f"radio 取值异常：{values}"
+        )
+        self.assertEqual(len(values), 3)
 
     def test_default_checked_is_mock(self) -> None:
         self.assertRegex(self.html, r'name="video_provider"\s+value="mock"\s+checked')

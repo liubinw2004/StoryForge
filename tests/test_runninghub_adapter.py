@@ -464,9 +464,13 @@ class TestRunningHubRegistration(unittest.TestCase):
         self.assertIs(ADAPTER_REGISTRY[VideoProvider.RUNNINGHUB], RunningHubAdapter)
 
     def test_registry_only_mock_and_runninghub(self) -> None:
-        self.assertEqual(set(ADAPTER_REGISTRY.keys()), {VideoProvider.MOCK, VideoProvider.RUNNINGHUB})
+        self.assertEqual(
+            set(ADAPTER_REGISTRY.keys()),
+            {VideoProvider.MOCK, VideoProvider.RUNNINGHUB, VideoProvider.MINIMAX_H3},
+        )
 
     def test_removed_providers_are_gone(self) -> None:
+        # 旧的 ``minimax`` provider 已下线；新增的 ``minimax_h3`` 是另一回事
         for name in ("kling", "seedance", "minimax", "generic"):
             self.assertNotIn(name, {p.value for p in VideoProvider})
 
