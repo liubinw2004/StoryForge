@@ -12,6 +12,8 @@ from app.models.schemas import (
     ConfirmScriptRequest,
     ExportRequest,
     PipelineRunRequest,
+    ScriptDocument,
+    StoryDocument,
 )
 from app.utils.ffmpeg_utils import FFmpegError
 from app.utils.logger import get_logger
@@ -46,6 +48,47 @@ def run_pipeline(request: PipelineRunRequest) -> dict:
     output_rel = status.output_dir if status else Paths.to_rel_outputs(output_dir)
     _log.info("[pipeline:%s] 任务已启动，输出目录 %s", task_id, output_rel)
     return ok({"task_id": task_id, "output_dir": output_rel})
+
+
+@router.post("/import")
+def import_storyboard(body: dict) -> dict:
+    """直接导入外部写好的剧情+分镜，跳过 LLM 与配音，停在首帧链待命。
+
+    请求体：``{"story": {...} | null, "script": {...}, "style": "cinematic sci-fi"}``。
+    ``script.shots`` 可含任意时长（含 15 秒），不做 2–10 秒校验。
+    """
+    config = get_config_store().get_raw()
+    manager = get_task_manager()
+
+    story_raw = body.get("story")
+    script_raw = body.get("script")
+    if not isinstance(script_raw, dict) or not script_raw.get("shots"):
+        return fail(err_msg(ErrorCode.CFG_INVALID, "script 必须包含 shots 列表"))
+    try:
+        story = StoryDocument(**story_raw) if isinstance(story_raw, dict) else None
+        script = ScriptDocument(**script_raw)
+    except Exception as exc:  # noqa: BLE001
+        return fail(err_msg(ErrorCode.CFG_INVALID, f"分镜数据格式错误：{exc}"))
+
+    request = PipelineRunRequest(
+        dialogue=(story.source_dialogue if story and story.source_dialogue else "外部导入分镜"),
+        style=str(body.get("style") or script.style or "realistic"),
+        shot_count=max(2, min(8, len(script.shots))),
+        shot_duration=10,
+        resolution=config.resolution,
+        skip_video_eval=True,
+        review=False,
+    )
+    output_dir = Paths.new_output_dir()
+    task_id = manager.create_task(output_dir, config)
+    manager.import_storyboard(task_id, story, script, request)
+    status = manager.get(task_id)
+    output_rel = status.output_dir if status else Paths.to_rel_outputs(output_dir)
+    _log.info(
+        "[pipeline:%s] 已导入分镜（%d 镜），停在首帧链待命，输出目录 %s",
+        task_id, len(script.shots), output_rel,
+    )
+    return ok({"task_id": task_id, "output_dir": output_rel, "shot_count": len(script.shots)})
 
 
 @router.get("/{task_id}/status")

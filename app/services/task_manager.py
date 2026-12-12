@@ -135,6 +135,46 @@ class TaskManager:
             )
         return task_id
 
+    def import_storyboard(
+        self,
+        task_id: str,
+        story: StoryDocument | None,
+        script: ScriptDocument,
+        request: PipelineRunRequest,
+    ) -> None:
+        """直接导入外部分镜脚本并进入首帧链待命（供 /api/pipeline/import 使用）。
+
+        与 run_pipeline 的区别：**不调用 LLM、不配音、不校验时长**，直接把现成的
+        story/script 落到任务记录里，然后进入 director 阶段等待上传初始图。
+        适用于用户已在外部写好分镜、只需 StoryForge 承载首帧链的场景。
+        """
+        record = self._records.get(task_id)
+        if record is None:
+            return
+        out_dir = record.directory
+        with self._lock:
+            record.request = request
+            if story is not None:
+                record.story = story
+                self._write_json(out_dir / "story.json", story.model_dump(mode="json"))
+            record.script = script
+            self._write_json(out_dir / "script.json", script.model_dump(mode="json"))
+            self.set_state(task_id, TaskState.RUNNING)
+
+        if story is not None:
+            self.update_stage(
+                task_id, StageName.STORY, TaskState.SUCCESS,
+                f"外部导入：共 {len(story.beats)} 个情节点",
+            )
+            self.append_log(task_id, f"已导入剧情《{story.title}》（共 {len(story.beats)} 个情节点）")
+        self.update_stage(
+            task_id, StageName.SCRIPT, TaskState.SUCCESS,
+            f"外部导入：共 {len(script.shots)} 个镜头",
+        )
+        self.update_stage(task_id, StageName.VOICE, TaskState.SUCCESS, "外部导入，未配音")
+        self.append_log(task_id, f"已导入分镜《{script.title}》，共 {len(script.shots)} 个镜头")
+        self._init_director_stage(task_id)
+
     def set_request(self, task_id: str, request: PipelineRunRequest, config: Config) -> None:
         """记录任务的请求参数与配置快照。"""
         with self._lock:
@@ -1042,9 +1082,10 @@ class TaskManager:
         """
         for index, shot in enumerate(script.shots, start=1):
             label = shot.shot_id or f"shot_{index:03d}"
-            if shot.duration < 2 or shot.duration > 10:
+            # 放宽上限：MiniMax H3 单段原生支持 4–15 秒，允许 15 秒分镜通过人工确认。
+            if shot.duration < 2 or shot.duration > 15:
                 raise KeyError(
-                    err_msg(ErrorCode.CFG_INVALID, f"{label} 的时长须为 2–10 秒")
+                    err_msg(ErrorCode.CFG_INVALID, f"{label} 的时长须为 2–15 秒")
                 )
             if not shot.prompt.strip():
                 raise KeyError(

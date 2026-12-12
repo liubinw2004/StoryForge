@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import socket
@@ -20,7 +21,7 @@ from contextlib import asynccontextmanager
 import uvicorn
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -88,6 +89,24 @@ if Paths.STATIC_DIR.exists():
 def index() -> FileResponse:
     """返回单页应用首页（零外网依赖）。"""
     return FileResponse(str(Paths.STATIC_DIR / "index.html"))
+
+
+@app.get("/go", include_in_schema=False, response_class=HTMLResponse)
+def go_to_task(task: str = "") -> str:
+    """同源入口：把 task 写入前端 localStorage 后跳回首页，用于载入外部导入的任务。
+
+    仅在本机回环使用；task 为 StoryForge 的任务 ID（十六进制字符串）。
+    """
+    safe = "".join(ch for ch in task if ch in "0123456789abcdefABCDEF")
+    return (
+        "<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<title>载入任务…</title></head><body><p>正在载入任务…</p>"
+        "<script>"
+        f"var t={json.dumps(safe)};"
+        "if(t){localStorage.setItem('storyforge_task_id',t);}"
+        "window.location.replace('/');"
+        "</script></body></html>"
+    )
 
 
 @app.get("/api/health")
