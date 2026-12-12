@@ -114,6 +114,10 @@ class Config(BaseModel):
     rh_prompt_field_name: str = "prompt"
     rh_duration_node_id: str = "6"                # 时长节点
     rh_duration_field_name: str = "duration_seconds"
+    # 画幅节点（与时长同在 nodeId=6，不同 fieldName；默认锁 16:9）
+    rh_aspect_node_id: str = "6"
+    rh_aspect_field_name: str = "aspect_ratio"
+    rh_aspect_ratio: str = "16:9"                 # 16:9 / 9:16 / 1:1 / auto
     rh_seed_node_id: str = "9"                    # 种子节点
     rh_seed_field_name: str = "seed"
 

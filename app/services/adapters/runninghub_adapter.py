@@ -104,6 +104,12 @@ class RunningHubAdapter(VideoGeneratorInterface):
         self.duration_field_name = str(
             getattr(cfg, "rh_duration_field_name", "duration_seconds") or "duration_seconds"
         ).strip()
+        # 画幅节点（与时长同在 nodeId=6，不同 fieldName；默认锁 16:9）
+        self.aspect_node_id = str(getattr(cfg, "rh_aspect_node_id", "6") or "6").strip()
+        self.aspect_field_name = str(
+            getattr(cfg, "rh_aspect_field_name", "aspect_ratio") or "aspect_ratio"
+        ).strip()
+        self.aspect_ratio = str(getattr(cfg, "rh_aspect_ratio", "16:9") or "16:9").strip()
         # 种子节点
         self.seed_node_id = str(getattr(cfg, "rh_seed_node_id", "9") or "9").strip()
         self.seed_field_name = str(getattr(cfg, "rh_seed_field_name", "seed") or "seed").strip()
@@ -354,10 +360,12 @@ class RunningHubAdapter(VideoGeneratorInterface):
         seed: int,
         file_name: str,
     ) -> list[dict]:
-        """组装工作流提交的 ``nodeInfoList``（四类节点）。
+        """组装工作流提交的 ``nodeInfoList``（首帧/提示词/时长/画幅/种子五类节点）。
 
         契约（对齐官方 §5.3）：字段名必须是 ``fieldValue``（**不是** ``value``）；
-        image/prompt 节点传字符串，duration_seconds/seed 节点传整数。
+        image/prompt/aspect_ratio 节点传字符串，duration_seconds/seed 节点传整数。
+        画幅节点与时长节点同在 nodeId=6、但 fieldName 不同，故不冲突；显式提交
+        aspect_ratio=16:9 可避免工作流 `auto` 推断出 4:3。
 
         Args:
             prompt: 提示词。
@@ -383,6 +391,11 @@ class RunningHubAdapter(VideoGeneratorInterface):
                 "nodeId": self.duration_node_id,
                 "fieldName": self.duration_field_name,
                 "fieldValue": int(duration),
+            },
+            {
+                "nodeId": self.aspect_node_id,
+                "fieldName": self.aspect_field_name,
+                "fieldValue": self.aspect_ratio,
             },
             {
                 "nodeId": self.seed_node_id,

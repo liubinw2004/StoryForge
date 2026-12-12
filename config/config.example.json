@@ -23,5 +23,8 @@
   "rh_duration_node_id": "6",
   "rh_duration_field_name": "duration_seconds",
   "rh_seed_node_id": "9",
-  "rh_seed_field_name": "seed"
+  "rh_seed_field_name": "seed",
+  "rh_aspect_node_id": "6",
+  "rh_aspect_field_name": "aspect_ratio",
+  "rh_aspect_ratio": "16:9"
 }
